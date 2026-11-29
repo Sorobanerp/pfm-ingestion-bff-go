@@ -440,7 +440,7 @@ func (s *Server) requireTenantID(w http.ResponseWriter, r *http.Request) (string
 
 type statusCaptureResponseWriter struct {
 	http.ResponseWriter
-	statusCode int
+	statusCode  int
 	respPreview bytes.Buffer
 }
 
@@ -578,19 +578,19 @@ func (s *Server) withMiddlewares(next http.Handler) http.Handler {
 		}
 
 		logEntry := map[string]any{
-			"timestamp":                time.Now().UTC().Format(time.RFC3339Nano),
-			"level":                    level,
-			"service":                  "pfm-ingestion-bff-go",
-			"env":                      envName,
-			"cloudwatch_logs_enabled":  false,
-			"dd.trace_id":              traceID,
-			"tenant_id":                r.Header.Get("X-Tenant-ID"),
-			"http.method":              r.Method,
-			"http.url":                 r.URL.RequestURI(),
-			"http.status_code":         crw.statusCode,
-			"http.auth_header_masked":  maskAuthorizationHeader(r.Header.Get("Authorization")),
-			"duration_ms":              time.Since(start).Milliseconds(),
-			"payload_preview":          reqPreview,
+			"timestamp":               time.Now().UTC().Format(time.RFC3339Nano),
+			"level":                   level,
+			"service":                 "pfm-ingestion-bff-go",
+			"env":                     envName,
+			"cloudwatch_logs_enabled": false,
+			"dd.trace_id":             traceID,
+			"tenant_id":               r.Header.Get("X-Tenant-ID"),
+			"http.method":             r.Method,
+			"http.url":                r.URL.RequestURI(),
+			"http.status_code":        crw.statusCode,
+			"http.auth_header_masked": maskAuthorizationHeader(r.Header.Get("Authorization")),
+			"duration_ms":             time.Since(start).Milliseconds(),
+			"payload_preview":         reqPreview,
 		}
 		if crw.statusCode >= 400 {
 			logEntry["error.stack"] = observability.MaskSensitivePII(crw.respPreview.String())

@@ -132,7 +132,7 @@ func TestSimulateContract_EdgeCasesAnd500(t *testing.T) {
 	// 1. Forecast returns 500 (line 155), negative extra amount (line 168), term < 1 (line 172)
 	req1 := ContractSimulateRequest{
 		OutstandingBalance:      "10000.00",
-		RemainingInstallments:   0, // term < 1
+		RemainingInstallments:   0,        // term < 1
 		ExtraAmortizationAmount: "-50.00", // negative extra
 		PrepaymentStrategy:      "REDUCE_TERM",
 	}

@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dantas-pfm/pfm-ingestion-bff-go/internal/observability"
 	"github.com/shopspring/decimal"
 )
 
@@ -383,6 +384,7 @@ func (f *HttpGrpcBridgeForwarder) ForwardReceipt(
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Tenant-ID", receipt.TenantID)
+	observability.InjectTraceparent(ctx, req.Header)
 
 	resp, err := f.client.Do(req)
 	if err != nil {

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/dantas-pfm/pfm-ingestion-bff-go/internal/domain"
+	"github.com/dantas-pfm/pfm-ingestion-bff-go/internal/observability"
 	kafkago "github.com/segmentio/kafka-go"
 	"github.com/segmentio/kafka-go/sasl/scram"
 )
@@ -32,6 +33,8 @@ type StatementExtractedKafkaEvent struct {
 	TotalInstallments  int    `json:"total_installments"`
 	Kind               string `json:"kind"`
 	OccurredAt         string `json:"occurred_at"`
+	TraceID            string `json:"trace_id,omitempty"`
+	Traceparent        string `json:"traceparent,omitempty"`
 }
 
 // MessageWriter abstracts kafka-go Writer for unit testing and production Kafka brokers.
@@ -122,6 +125,8 @@ func (p *StatementEventProducer) PublishStatementTransactions(
 
 	msgs := make([]kafkago.Message, 0, len(statement.Transactions))
 	nowISO := time.Now().UTC().Format(time.RFC3339)
+	traceparent := observability.OutboundTraceparent(ctx)
+	traceID, _ := observability.TraceIDs(traceparent)
 
 	for _, tx := range statement.Transactions {
 		evt := StatementExtractedKafkaEvent{
@@ -138,6 +143,8 @@ func (p *StatementEventProducer) PublishStatementTransactions(
 			TotalInstallments:  tx.TotalInstallments,
 			Kind:               string(tx.Kind),
 			OccurredAt:         nowISO,
+			TraceID:            traceID,
+			Traceparent:        traceparent,
 		}
 		payload, err := json.Marshal(evt)
 		if err != nil {
@@ -151,6 +158,7 @@ func (p *StatementEventProducer) PublishStatementTransactions(
 				{Key: "tenant_id", Value: []byte(tx.TenantID)},
 				{Key: "idempotency_key", Value: []byte(tx.IdempotencyKey)},
 				{Key: "schema_version", Value: []byte("1.0.0")},
+				{Key: observability.TraceparentHeader, Value: []byte(traceparent)},
 			},
 		})
 	}

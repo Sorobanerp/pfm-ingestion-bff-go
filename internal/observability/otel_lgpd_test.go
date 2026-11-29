@@ -55,8 +55,11 @@ func TestObservabilityAndLgpdSanitizer(t *testing.T) {
 		t.Fatalf("PII leaked: %s", masked)
 	}
 
-	logLine := FormatStructuredJSONLog("pfm-ingestion-bff-go", "", "CPF 11122233344 password=abc", validTP)
+	logLine := FormatStructuredJSONLog("pfm-ingestion-bff-go", "dev", "1.2.3", "tenant-1", "", "CPF 11122233344 password=abc", validTP)
 	if !strings.Contains(logLine, "[CPF_MASKED]") || !strings.Contains(logLine, "[REDACTED]") || !strings.Contains(logLine, "4bf92f3577b34da6a3ce929d0e0e4736") {
 		t.Fatalf("unexpected structured log: %s", logLine)
+	}
+	if !strings.Contains(logLine, `"env":"dev"`) || !strings.Contains(logLine, `"version":"1.2.3"`) || !strings.Contains(logLine, `"tenant_id":"tenant-1"`) {
+		t.Fatalf("env/version/tenant missing: %s", logLine)
 	}
 }
