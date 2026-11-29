@@ -4,7 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -30,7 +30,8 @@ func main() {
 	defer stop()
 
 	if err := run(ctx, os.Getenv); err != nil {
-		log.Fatalf("server error: %v", err)
+		slog.ErrorContext(ctx, "server error", "err", err)
+		os.Exit(1)
 	}
 }
 
@@ -60,6 +61,7 @@ func loadDotEnvLocal(path string) {
 
 func run(ctx context.Context, getenv func(string) string) error {
 	_ = observability.InitOtlpConfig(getenv, "pfm-ingestion-bff-go")
+	logger := observability.InitDefaultLogger(getenv, "pfm-ingestion-bff-go")
 	isLocal := strings.EqualFold(strings.TrimSpace(getenv("APP_ENV")), "local")
 
 	defaultPort := "18100"
@@ -98,7 +100,7 @@ func run(ctx context.Context, getenv func(string) string) error {
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 	)
 	if err != nil {
-		log.Printf("WARN: failed to initialize gRPC client channel to %s: %v", coreLedgerGrpcTarget, err)
+		logger.WarnContext(ctx, "failed to initialize gRPC client channel", "target", coreLedgerGrpcTarget, "err", err)
 	} else {
 		defer grpcConn.Close()
 	}
@@ -134,7 +136,7 @@ func run(ctx context.Context, getenv func(string) string) error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("pfm-ingestion-bff-go listening on :%s (HTTP/2, Swagger UI at http://localhost:%s/swagger/index.html)", port, port)
+		logger.InfoContext(ctx, "pfm-ingestion-bff-go listening (HTTP/2 & Swagger UI enabled)", "port", port)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}

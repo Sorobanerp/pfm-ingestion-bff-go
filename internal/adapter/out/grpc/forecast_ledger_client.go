@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	DefaultGrpcClientTimeout = 3 * time.Second
+	DefaultGrpcClientTimeout    = 3 * time.Second
 	DefaultMaxIdempotentRetries = 2
 )
 
