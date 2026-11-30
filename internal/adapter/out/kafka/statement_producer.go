@@ -86,9 +86,13 @@ func NewUpstashStatementEventProducer(cfg KafkaConfig) (*StatementEventProducer,
 		RequiredAcks: kafkago.RequireAll,
 	}
 	if cfg.UseSASLSSL {
-		mechanism, err := scram.Mechanism(scram.SHA256, cfg.Username, cfg.Password)
+		algo := scram.SHA256
+		if strings.EqualFold(strings.TrimSpace(os.Getenv("KAFKA_SASL_MECHANISM")), "SCRAM-SHA-512") {
+			algo = scram.SHA512
+		}
+		mechanism, err := scram.Mechanism(algo, cfg.Username, cfg.Password)
 		if err != nil {
-			return nil, fmt.Errorf("failed to create SCRAM-SHA-256 mechanism: %w", err)
+			return nil, fmt.Errorf("failed to create SCRAM mechanism: %w", err)
 		}
 		w.Transport = &kafkago.Transport{
 			SASL: mechanism,
@@ -98,17 +102,28 @@ func NewUpstashStatementEventProducer(cfg KafkaConfig) (*StatementEventProducer,
 	return &StatementEventProducer{writer: w}, nil
 }
 
-// NewStatementEventProducerFromEnv builds a Kafka producer from environment variables (supporting SASL_SSL for Upstash).
+// NewStatementEventProducerFromEnv builds a Kafka producer from environment variables (supporting SASL_SSL for Redpanda Serverless).
 func NewStatementEventProducerFromEnv(brokers []string) (*StatementEventProducer, error) {
+	username := firstNonEmpty(os.Getenv("KAFKA_USERNAME"), os.Getenv("KAFKA_SASL_USERNAME"))
+	password := firstNonEmpty(os.Getenv("KAFKA_PASSWORD"), os.Getenv("KAFKA_SASL_PASSWORD"))
 	protocol := strings.ToUpper(strings.TrimSpace(os.Getenv("KAFKA_SECURITY_PROTOCOL")))
-	useSASL := protocol == "SASL_SSL"
+	useSASL := protocol == "SASL_SSL" || (username != "" && password != "")
 	return NewUpstashStatementEventProducer(KafkaConfig{
 		Brokers:    brokers,
 		Topic:      TopicStatementRawExtracted,
-		Username:   os.Getenv("KAFKA_SASL_USERNAME"),
-		Password:   os.Getenv("KAFKA_SASL_PASSWORD"),
+		Username:   username,
+		Password:   password,
 		UseSASLSSL: useSASL,
 	})
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
 }
 
 func NewStatementEventProducerWithWriter(writer MessageWriter) *StatementEventProducer {

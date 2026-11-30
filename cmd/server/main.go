@@ -82,7 +82,8 @@ func run(ctx context.Context, getenv func(string) string) error {
 
 	port := envOrDefault(getenv, "SERVER_PORT", envOrDefault(getenv, "PORT", defaultPort))
 	localstackURL := envOrDefault(getenv, "AWS_ENDPOINT_URL", envOrDefault(getenv, "LOCALSTACK_ENDPOINT", defaultLocalstack))
-	kafkaBrokers := strings.Split(envOrDefault(getenv, "KAFKA_BROKERS", defaultKafka), ",")
+	kafkaBrokerRaw := envOrDefault(getenv, "KAFKA_BROKER", envOrDefault(getenv, "KAFKA_BROKERS", defaultKafka))
+	kafkaBrokers := strings.Split(kafkaBrokerRaw, ",")
 	coreLedgerGrpcTarget := envOrDefault(getenv, "CORE_LEDGER_GRPC_ADDR", defaultCoreGrpc)
 	eastWestScheme := envOrDefault(getenv, "EAST_WEST_SCHEME", "http")
 	coreLedgerHttpURL := envOrDefault(getenv, "CORE_LEDGER_HTTP_URL", eastWestScheme+"://"+defaultCoreHttp)
@@ -107,7 +108,11 @@ func run(ctx context.Context, getenv func(string) string) error {
 
 	pdfParser := pdf.NewZeroPersistencePDFParser()
 	awsAdapter := aws.NewResilientLocalStackAdapter(localstackURL, aws.DefaultResiliencePolicy())
-	kafkaProducer := kafka.NewStatementEventProducer(kafkaBrokers)
+	kafkaProducer, err := kafka.NewStatementEventProducerFromEnv(kafkaBrokers)
+	if err != nil {
+		logger.WarnContext(ctx, "fallback to plain Kafka producer", "err", err)
+		kafkaProducer = kafka.NewStatementEventProducer(kafkaBrokers)
+	}
 	defer kafkaProducer.Close()
 
 	ingestService := service.NewStatementIngestionService(
