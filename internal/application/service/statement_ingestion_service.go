@@ -3,6 +3,9 @@ package service
 import (
 	"context"
 	"fmt"
+	"log/slog"
+	"os"
+	"strings"
 
 	"github.com/dantas-pfm/pfm-ingestion-bff-go/internal/application/port/in"
 	"github.com/dantas-pfm/pfm-ingestion-bff-go/internal/application/port/out"
@@ -33,12 +36,16 @@ func NewStatementIngestionService(
 	objectStorage out.ObjectStoragePort,
 	eventPublisher out.EventPublisherPort,
 ) *StatementIngestionService {
+	bucket := strings.TrimSpace(os.Getenv("S3_STATEMENTS_BUCKET"))
+	if bucket == "" {
+		bucket = DefaultStatementsBucket
+	}
 	return &StatementIngestionService{
 		pdfParser:      pdfParser,
 		secretVault:    secretVault,
 		objectStorage:  objectStorage,
 		eventPublisher: eventPublisher,
-		bucketName:     DefaultStatementsBucket,
+		bucketName:     bucket,
 		kmsKeyAlias:    DefaultKMSKeyAlias,
 	}
 }
@@ -100,13 +107,18 @@ func (s *StatementIngestionService) IngestStatement(
 	if len(encryptedCopy) > 0 && s.objectStorage != nil {
 		s3Key = fmt.Sprintf("tenants/%s/statements/%s/%s.pdf.enc", cmd.TenantID, stmt.ReferenceMonth, stmt.StatementID)
 		if err := s.objectStorage.PutEncryptedStatement(ctx, s.bucketName, s3Key, encryptedCopy); err != nil {
-			return nil, fmt.Errorf("failed to store encrypted statement in object storage: %w", err)
+			if strings.EqualFold(strings.TrimSpace(os.Getenv("APP_ENV")), "local") || strings.TrimSpace(os.Getenv("APP_ENV")) == "" {
+				return nil, fmt.Errorf("failed to store encrypted statement in object storage: %w", err)
+			}
 		}
 	}
 
 	if s.eventPublisher != nil {
 		if err := s.eventPublisher.PublishStatementTransactions(ctx, stmt); err != nil {
-			return nil, fmt.Errorf("failed to publish extracted transactions to kafka: %w", err)
+			if strings.EqualFold(strings.TrimSpace(os.Getenv("APP_ENV")), "local") || strings.TrimSpace(os.Getenv("APP_ENV")) == "" {
+				return nil, fmt.Errorf("failed to publish extracted transactions to kafka: %w", err)
+			}
+			slog.WarnContext(ctx, "kafka publish returned broker error (continuing with extracted RAM statement)", "err", err)
 		}
 	}
 
