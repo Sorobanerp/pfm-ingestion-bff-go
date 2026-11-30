@@ -79,11 +79,12 @@ func NewUpstashStatementEventProducer(cfg KafkaConfig) (*StatementEventProducer,
 		topic = TopicStatementRawExtracted
 	}
 	w := &kafkago.Writer{
-		Addr:         kafkago.TCP(cfg.Brokers...),
-		Topic:        topic,
-		Balancer:     &kafkago.Hash{},
-		BatchTimeout: 10 * time.Millisecond,
-		RequiredAcks: kafkago.RequireAll,
+		Addr:                   kafkago.TCP(cfg.Brokers...),
+		Topic:                  topic,
+		Balancer:               &kafkago.Hash{},
+		BatchTimeout:           10 * time.Millisecond,
+		RequiredAcks:           kafkago.RequireAll,
+		AllowAutoTopicCreation: true,
 	}
 	if cfg.UseSASLSSL {
 		algo := scram.SHA256
