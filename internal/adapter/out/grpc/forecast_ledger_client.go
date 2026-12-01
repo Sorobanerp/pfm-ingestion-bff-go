@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dantas-pfm/pfm-ingestion-bff-go/internal/observability"
 	"github.com/shopspring/decimal"
 	"github.com/sony/gobreaker"
 )
@@ -84,31 +85,38 @@ func (c *EastWestGrpcBridgeClient) CircuitState() gobreaker.State {
 	return c.cb.State()
 }
 
+// HasCoreLedger returns true when an upstream Core Ledger endpoint is configured (dev/prod).
+func (c *EastWestGrpcBridgeClient) HasCoreLedger() bool {
+	return c != nil && strings.TrimSpace(c.coreLedgerURL) != ""
+}
+
 func (c *EastWestGrpcBridgeClient) FetchDashboardSummary(
 	ctx context.Context,
 	tenantID string,
 	scope string,
 ) (map[string]any, error) {
-	if c.coreLedgerURL != "" && !c.isCircuitOpen() {
-		reqCtx, cancel := context.WithTimeout(ctx, DefaultGrpcClientTimeout)
-		req, err := http.NewRequestWithContext(
-			reqCtx,
+	if c.coreLedgerURL != "" {
+		res, err := c.callCoreLedgerRequest(
+			ctx,
 			http.MethodGet,
-			c.coreLedgerURL+"/pfm.v1.CoreLedgerService/GetTenantFinancialSummary?referenceMonth=2026-11&currency=BRL",
+			"/pfm.v1.CoreLedgerService/GetTenantFinancialSummary?referenceMonth=2026-11&currency=BRL",
+			tenantID,
 			nil,
 		)
-		if err == nil {
-			req.Header.Set("X-Tenant-ID", tenantID)
-			resp, doErr := c.httpClient.Do(req)
-			if doErr == nil && resp != nil && resp.StatusCode == http.StatusOK {
-				_ = resp.Body.Close()
-				c.recordSuccess()
-			} else if resp != nil {
-				_ = resp.Body.Close()
-				c.recordFailure()
-			}
+		if err != nil {
+			return nil, err
 		}
-		cancel()
+		if _, ok := res["tenantId"]; !ok {
+			res["tenantId"] = tenantID
+		}
+		res["scope"] = scope
+		res["source"] = "core-ledger-rds"
+		if over, ok := res["overcommittedAlertTriggered"].(bool); ok && over {
+			res["trafficLight"] = "RED"
+		} else {
+			res["trafficLight"] = "GREEN"
+		}
+		return res, nil
 	}
 
 	// Exact-decimal computation (shopspring/decimal) formatted for the Executive Dashboard contract
@@ -235,6 +243,16 @@ func (c *EastWestGrpcBridgeClient) callCoreLedgerJson(
 	tenantID string,
 	reqBody any,
 ) (map[string]any, error) {
+	return c.callCoreLedgerRequest(ctx, http.MethodPost, endpoint, tenantID, reqBody)
+}
+
+func (c *EastWestGrpcBridgeClient) callCoreLedgerRequest(
+	ctx context.Context,
+	method string,
+	endpoint string,
+	tenantID string,
+	reqBody any,
+) (map[string]any, error) {
 	if c.isCircuitOpen() {
 		return nil, ErrEastWestCircuitOpen
 	}
@@ -262,7 +280,7 @@ func (c *EastWestGrpcBridgeClient) callCoreLedgerJson(
 			reqCtx, cancel := context.WithTimeout(ctx, DefaultGrpcClientTimeout)
 			httpReq, reqErr := http.NewRequestWithContext(
 				reqCtx,
-				http.MethodPost,
+				method,
 				c.coreLedgerURL+endpoint,
 				bodyReader,
 			)
@@ -270,9 +288,14 @@ func (c *EastWestGrpcBridgeClient) callCoreLedgerJson(
 				cancel()
 				return nil, reqErr
 			}
-			httpReq.Header.Set("Content-Type", "application/json")
+			if rawBody != nil {
+				httpReq.Header.Set("Content-Type", "application/json")
+			}
 			if tenantID != "" {
 				httpReq.Header.Set("X-Tenant-ID", tenantID)
+			}
+			if tp := observability.TraceparentFromContext(ctx); tp != "" {
+				httpReq.Header.Set("traceparent", tp)
 			}
 
 			resp, doErr := c.httpClient.Do(httpReq)
@@ -326,6 +349,31 @@ func (c *EastWestGrpcBridgeClient) callCoreLedgerJson(
 		return nil, err
 	}
 	return out.(map[string]any), nil
+}
+
+func (c *EastWestGrpcBridgeClient) CreateCreditCard(ctx context.Context, tenantID string, body map[string]any) (map[string]any, error) {
+	return c.callCoreLedgerRequest(ctx, http.MethodPost, "/pfm.v1.CoreLedgerService/CreateCreditCard", tenantID, body)
+}
+
+func (c *EastWestGrpcBridgeClient) ListCreditCards(ctx context.Context, tenantID string) (map[string]any, error) {
+	return c.callCoreLedgerRequest(ctx, http.MethodGet, "/pfm.v1.CoreLedgerService/ListCreditCards", tenantID, nil)
+}
+
+func (c *EastWestGrpcBridgeClient) RecordTransaction(ctx context.Context, tenantID string, body map[string]any) (map[string]any, error) {
+	return c.callCoreLedgerRequest(ctx, http.MethodPost, "/pfm.v1.CoreLedgerService/RecordTransaction", tenantID, body)
+}
+
+func (c *EastWestGrpcBridgeClient) RefundTransaction(ctx context.Context, tenantID, transactionID, idempotencyKey string) (map[string]any, error) {
+	body := map[string]any{"transactionId": transactionID, "idempotencyKey": idempotencyKey}
+	return c.callCoreLedgerRequest(ctx, http.MethodPost, "/pfm.v1.CoreLedgerService/RefundTransaction", tenantID, body)
+}
+
+func (c *EastWestGrpcBridgeClient) ListTransactions(ctx context.Context, tenantID string) (map[string]any, error) {
+	return c.callCoreLedgerRequest(ctx, http.MethodGet, "/pfm.v1.CoreLedgerService/ListTransactions", tenantID, nil)
+}
+
+func (c *EastWestGrpcBridgeClient) IngestReceipt(ctx context.Context, tenantID string, body map[string]any) (map[string]any, error) {
+	return c.callCoreLedgerRequest(ctx, http.MethodPost, "/pfm.v1.CoreLedgerService/IngestReceipt", tenantID, body)
 }
 
 func (c *EastWestGrpcBridgeClient) ListTenants(ctx context.Context, pageSize int, pageToken, statusFilter, planFilter string) (map[string]any, error) {

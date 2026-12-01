@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -15,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	grpcout "github.com/dantas-pfm/pfm-ingestion-bff-go/internal/adapter/out/grpc"
 	"github.com/shopspring/decimal"
 )
 
@@ -314,6 +316,24 @@ func (s *Server) handleCreateCard(w http.ResponseWriter, r *http.Request) {
 		req.Currency = "BRL"
 	}
 
+	if s.eastWestClient != nil && s.eastWestClient.HasCoreLedger() {
+		res, err := s.eastWestClient.CreateCreditCard(r.Context(), tenantID, map[string]any{
+			"issuer":      strings.ToUpper(req.Issuer),
+			"last4":       req.Last4,
+			"creditLimit": limitDec.StringFixed(4),
+		})
+		if err != nil {
+			writeUpstreamError(w, r, err)
+			return
+		}
+		res["card_id"] = res["cardId"]
+		res["credit_limit"] = res["creditLimit"]
+		res["available_limit"] = res["availableLimit"]
+		res["tenant_id"] = tenantID
+		writeJSONWithETagAndCompression(w, r, http.StatusCreated, res)
+		return
+	}
+
 	localTxMu.Lock()
 	card := LocalCardDTO{
 		CardID:         fmt.Sprintf("card-%s-%s", req.Last4, tenantID[:8]),
@@ -336,6 +356,17 @@ func (s *Server) handleListCards(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if s.eastWestClient != nil && s.eastWestClient.HasCoreLedger() {
+		res, err := s.eastWestClient.ListCreditCards(r.Context(), tenantID)
+		if err != nil {
+			writeUpstreamError(w, r, err)
+			return
+		}
+		res["tenant_id"] = tenantID
+		res["source"] = "core-ledger-rds"
+		writeJSONWithETagAndCompression(w, r, http.StatusOK, res)
+		return
+	}
 	localTxMu.RLock()
 	cards := append([]LocalCardDTO{}, localCardStore[tenantID]...)
 	localTxMu.RUnlock()
@@ -352,6 +383,15 @@ func addMonthsToCompetence(ym string, offset int) string {
 		t = time.Date(2026, time.November, 1, 0, 0, 0, 0, time.UTC)
 	}
 	return t.AddDate(0, offset, 0).Format("2006-01")
+}
+
+func writeUpstreamError(w http.ResponseWriter, r *http.Request, err error) {
+	var upstreamErr *grpcout.UpstreamHTTPError
+	if errors.As(err, &upstreamErr) {
+		writeJSONWithETagAndCompression(w, r, upstreamErr.StatusCode, map[string]string{"error": upstreamErr.Message})
+		return
+	}
+	writeJSONWithETagAndCompression(w, r, http.StatusBadGateway, map[string]string{"error": err.Error()})
 }
 
 func (s *Server) handleCreateTransaction(w http.ResponseWriter, r *http.Request) {
@@ -442,6 +482,39 @@ func (s *Server) handleCreateTransaction(w http.ResponseWriter, r *http.Request)
 	}
 	if req.InstallmentNumber <= 0 {
 		req.InstallmentNumber = 1
+	}
+
+	if s.eastWestClient != nil && s.eastWestClient.HasCoreLedger() {
+		compDate := strings.TrimSpace(req.TransactionDate)
+		if compDate == "" {
+			compDate = req.CompetenceMonth + "-15"
+		}
+		res, err := s.eastWestClient.RecordTransaction(r.Context(), tenantID, map[string]any{
+			"cardId":             strings.TrimSpace(req.CardID),
+			"description":        req.Description,
+			"amount":             amtDec.StringFixed(4),
+			"currency":           req.Currency,
+			"categoryCode":       req.CategoryCode,
+			"paymentMethod":      req.PaymentMethod,
+			"competenceDate":     compDate,
+			"installmentTotal":   totalInst,
+			"installmentCurrent": req.InstallmentNumber,
+			"idempotencyKey":     req.IdempotencyKey,
+		})
+		if err != nil {
+			writeUpstreamError(w, r, err)
+			return
+		}
+		res["id"] = res["transactionId"]
+		res["tenant_id"] = tenantID
+		res["current_competence_spend"] = res["currentCompetenceSpend"]
+		res["total_installments"] = res["installmentTotal"]
+		res["installment_schedule"] = res["installmentSchedule"]
+		res["entry_type"] = res["entryType"]
+		res["category_code"] = res["categoryCode"]
+		res["source"] = "core-ledger-rds"
+		writeJSONWithETagAndCompression(w, r, http.StatusCreated, res)
+		return
 	}
 
 	// Calculate installment schedule with RN06 residual cent allocation on installment 1
@@ -601,6 +674,22 @@ func (s *Server) handleRefundTransaction(w http.ResponseWriter, r *http.Request)
 	}
 	txID := r.PathValue("id")
 
+	if s.eastWestClient != nil && s.eastWestClient.HasCoreLedger() {
+		res, err := s.eastWestClient.RefundTransaction(r.Context(), tenantID, txID, "")
+		if err != nil {
+			writeUpstreamError(w, r, err)
+			return
+		}
+		res["id"] = res["transactionId"]
+		res["tenant_id"] = tenantID
+		res["entry_type"] = res["entryType"]
+		res["original_transaction_id"] = res["originalTransactionId"]
+		res["category_code"] = res["categoryCode"]
+		res["source"] = "core-ledger-rds"
+		writeJSONWithETagAndCompression(w, r, http.StatusCreated, res)
+		return
+	}
+
 	localTxMu.Lock()
 	defer localTxMu.Unlock()
 	items := localTxStore[tenantID]
@@ -657,6 +746,18 @@ func (s *Server) handleListTransactions(w http.ResponseWriter, r *http.Request) 
 		writeJSONWithETagAndCompression(w, r, http.StatusForbidden, map[string]string{
 			"error": "forbidden: PLATFORM_ADMIN cannot read private tenant financial transactions (Zero-Trust LGPD)",
 		})
+		return
+	}
+	if s.eastWestClient != nil && s.eastWestClient.HasCoreLedger() {
+		res, err := s.eastWestClient.ListTransactions(r.Context(), tenantID)
+		if err != nil {
+			writeUpstreamError(w, r, err)
+			return
+		}
+		res["tenant_id"] = tenantID
+		res["rls_scope"] = fmt.Sprintf("SET LOCAL app.current_tenant_id = '%s'", tenantID)
+		res["source"] = "core-ledger-rds"
+		writeJSONWithETagAndCompression(w, r, http.StatusOK, res)
 		return
 	}
 	localTxMu.RLock()
