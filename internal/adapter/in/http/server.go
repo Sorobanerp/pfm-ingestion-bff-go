@@ -328,6 +328,39 @@ func (s *Server) handleNfceReceiptUpload(w http.ResponseWriter, r *http.Request)
 			})
 			return
 		}
+		if s.eastWestClient != nil && s.eastWestClient.HasCoreLedger() {
+			ledgerItems := make([]map[string]any, 0, len(req.Items))
+			for _, it := range req.Items {
+				ledgerItems = append(ledgerItems, map[string]any{
+					"ean":         it.EAN,
+					"description": it.Description,
+					"quantity":    it.Quantity,
+					"unitPrice":   it.UnitPrice,
+				})
+			}
+			res, err := s.eastWestClient.IngestReceipt(r.Context(), tenantID, map[string]any{
+				"accessKey":      accessKey,
+				"merchantName":   req.MerchantName,
+				"totalAmount":    req.TotalAmount,
+				"currency":       "BRL",
+				"idempotencyKey": req.IdempotencyKey,
+				"items":          ledgerItems,
+			})
+			if err != nil {
+				writeUpstreamError(w, r, err)
+				return
+			}
+			res["tenant_id"] = tenantID
+			res["access_key"] = accessKey
+			res["merchant_name"] = req.MerchantName
+			res["total_amount"] = req.TotalAmount
+			res["items_ingested"] = res["itemsIngested"]
+			res["inflation_alerts"] = res["inflationAlerts"]
+			res["status"] = "INGESTED_WITH_SKU_INFLATION_TRACKING"
+			res["source"] = "core-ledger-rds"
+			writeJSONWithETagAndCompression(w, r, http.StatusOK, res)
+			return
+		}
 		nfceStoreKey := tenantID + ":" + accessKey
 		localTxMu.Lock()
 		if localNfceKeys[nfceStoreKey] {

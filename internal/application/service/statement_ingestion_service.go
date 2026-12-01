@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"os"
 	"strings"
 
@@ -115,10 +114,7 @@ func (s *StatementIngestionService) IngestStatement(
 
 	if s.eventPublisher != nil {
 		if err := s.eventPublisher.PublishStatementTransactions(ctx, stmt); err != nil {
-			if strings.EqualFold(strings.TrimSpace(os.Getenv("APP_ENV")), "local") || strings.TrimSpace(os.Getenv("APP_ENV")) == "" {
-				return nil, fmt.Errorf("failed to publish extracted transactions to kafka: %w", err)
-			}
-			slog.WarnContext(ctx, "kafka publish returned broker error (continuing with extracted RAM statement)", "err", err)
+			return nil, fmt.Errorf("failed to publish extracted transactions to kafka: %w", err)
 		}
 	}
 
