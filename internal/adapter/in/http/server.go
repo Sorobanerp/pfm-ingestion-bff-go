@@ -23,6 +23,10 @@ import (
 	"github.com/dantas-pfm/pfm-ingestion-bff-go/internal/domain"
 	"github.com/dantas-pfm/pfm-ingestion-bff-go/internal/observability"
 	"github.com/shopspring/decimal"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -592,8 +596,32 @@ func (s *Server) withMiddlewares(next http.Handler) http.Handler {
 			reqPreview = "[BINARY_STREAM:" + r.Header.Get("X-File-Name") + "]"
 		}
 
+		extractedCtx := otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header))
+		spanCtx, span := otel.Tracer("pfm-ingestion-bff-go").Start(
+			extractedCtx,
+			r.Method+" "+r.URL.Path,
+			trace.WithSpanKind(trace.SpanKindServer),
+			trace.WithAttributes(
+				attribute.String("http.request.method", r.Method),
+				attribute.String("url.path", r.URL.Path),
+				attribute.String("pfm.tenant_id", r.Header.Get("X-Tenant-ID")),
+			),
+		)
+		defer span.End()
+
+		tp := observability.PropagateTraceHeaders(r, w.Header())
+		if sc := span.SpanContext(); sc.IsValid() {
+			tp = fmt.Sprintf("00-%s-%s-01", sc.TraceID().String(), sc.SpanID().String())
+			w.Header().Set("traceparent", tp)
+		}
+		spanCtx = observability.WithTraceparent(spanCtx, tp)
+		if tid := strings.TrimSpace(r.Header.Get("X-Tenant-ID")); tid != "" {
+			spanCtx = observability.WithTenant(spanCtx, tid)
+		}
+
 		crw := &statusCaptureResponseWriter{ResponseWriter: w, statusCode: http.StatusOK}
-		next.ServeHTTP(crw, r)
+		next.ServeHTTP(crw, r.WithContext(spanCtx))
+		span.SetAttributes(attribute.Int("http.response.status_code", crw.statusCode))
 
 		level := "DEBUG"
 		if crw.statusCode >= 500 {
@@ -605,8 +633,13 @@ func (s *Server) withMiddlewares(next http.Handler) http.Handler {
 		if envName == "" {
 			envName = "local"
 		}
+		tpParts := strings.Split(tp, "-")
 		traceID := r.Header.Get("X-Datadog-Trace-ID")
-		if traceID == "" {
+		spanID := ""
+		if len(tpParts) >= 3 {
+			traceID = tpParts[1]
+			spanID = tpParts[2]
+		} else if traceID == "" {
 			traceID = fmt.Sprintf("%d", start.UnixNano())
 		}
 
@@ -616,7 +649,11 @@ func (s *Server) withMiddlewares(next http.Handler) http.Handler {
 			"service":                 "pfm-ingestion-bff-go",
 			"env":                     envName,
 			"cloudwatch_logs_enabled": false,
+			"trace_id":                traceID,
+			"span_id":                 spanID,
 			"dd.trace_id":             traceID,
+			"dd.span_id":              spanID,
+			"traceparent":             tp,
 			"tenant_id":               r.Header.Get("X-Tenant-ID"),
 			"http.method":             r.Method,
 			"http.url":                r.URL.RequestURI(),

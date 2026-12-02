@@ -182,6 +182,12 @@ func (c *EastWestGrpcBridgeClient) SimulateContract(
 		)
 		if err == nil {
 			httpReq.Header.Set("Content-Type", "application/json")
+			if req.TenantID != "" {
+				httpReq.Header.Set("X-Tenant-ID", req.TenantID)
+			}
+			if tp := observability.TraceparentFromContext(ctx); tp != "" {
+				httpReq.Header.Set("traceparent", tp)
+			}
 			resp, doErr := c.httpClient.Do(httpReq)
 			if doErr == nil && resp != nil && resp.StatusCode == http.StatusOK {
 				var out map[string]any

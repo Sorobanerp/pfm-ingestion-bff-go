@@ -62,6 +62,16 @@ func loadDotEnvLocal(path string) {
 func run(ctx context.Context, getenv func(string) string) error {
 	_ = observability.InitOtlpConfig(getenv, "pfm-ingestion-bff-go")
 	logger := observability.InitDefaultLogger(getenv, "pfm-ingestion-bff-go")
+	shutdownTracer, tracerErr := observability.InitOtlpTracer(ctx, getenv, "pfm-ingestion-bff-go")
+	if tracerErr != nil {
+		logger.WarnContext(ctx, "failed to initialize OTLP tracer provider", "err", tracerErr)
+	} else {
+		defer func() {
+			shutCtx, shutCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			defer shutCancel()
+			_ = shutdownTracer(shutCtx)
+		}()
+	}
 	isLocal := strings.EqualFold(strings.TrimSpace(getenv("APP_ENV")), "local")
 
 	defaultPort := "18100"
