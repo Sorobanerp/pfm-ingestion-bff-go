@@ -201,7 +201,7 @@ func (s *SefazNfceScraper) ScrapeAndForward(
 			}
 
 			// Exponential Backoff + Jitter
-			backoff := time.Duration(1<<attempt)*15*time.Millisecond + time.Duration(rand.IntN(15))*time.Millisecond
+			backoff := time.Duration(1<<attempt)*15*time.Millisecond + time.Duration(rand.IntN(15))*time.Millisecond // #nosec G404 -- non-cryptographic retry backoff jitter
 			time.Sleep(backoff)
 		}
 	}

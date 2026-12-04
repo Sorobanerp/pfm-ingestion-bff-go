@@ -584,12 +584,12 @@ func (s *Server) handleCreateTransaction(w http.ResponseWriter, r *http.Request)
 			"paymentMethod":   tx.PaymentMethod,
 			"competenceMonth": tx.CompetenceMonth,
 		})
-		httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, strings.TrimRight(coreURL, "/")+"/pfm.v1.CoreLedgerService/ProcessReceipt", bytes.NewReader(ledgerPayload))
+		httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, strings.TrimRight(coreURL, "/")+"/pfm.v1.CoreLedgerService/ProcessReceipt", bytes.NewReader(ledgerPayload)) // #nosec G704 -- internal east-west Core Ledger endpoint
 		if err == nil {
 			httpReq.Header.Set("Content-Type", "application/json")
 			httpReq.Header.Set("X-Tenant-ID", tenantID)
 			client := &http.Client{Timeout: 2 * time.Second}
-			if resp, doErr := client.Do(httpReq); doErr == nil && resp != nil {
+			if resp, doErr := client.Do(httpReq); doErr == nil && resp != nil { // #nosec G704 -- internal east-west Core Ledger endpoint
 				_ = resp.Body.Close()
 			}
 		}
