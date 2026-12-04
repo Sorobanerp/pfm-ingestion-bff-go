@@ -623,7 +623,12 @@ func (s *Server) withMiddlewares(next http.Handler) http.Handler {
 		next.ServeHTTP(crw, r.WithContext(spanCtx))
 		span.SetAttributes(attribute.Int("http.response.status_code", crw.statusCode))
 
-		level := "DEBUG"
+		// Skip noisy 200 OK healthcheck logs to preserve Grafana Loki 50 GB/month free quota
+		if r.URL.Path == "/health" && crw.statusCode == http.StatusOK {
+			return
+		}
+
+		level := "INFO"
 		if crw.statusCode >= 500 {
 			level = "ERROR"
 		} else if crw.statusCode >= 400 {
