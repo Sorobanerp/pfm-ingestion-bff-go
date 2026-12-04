@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -24,7 +25,15 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
+func configureRuntimeMemory() {
+	if strings.TrimSpace(os.Getenv("GOMEMLIMIT")) == "" {
+		debug.SetMemoryLimit(180 * 1024 * 1024)
+	}
+	debug.SetGCPercent(75)
+}
+
 func main() {
+	configureRuntimeMemory()
 	loadDotEnvLocal(".env.local")
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

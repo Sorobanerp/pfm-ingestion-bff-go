@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -103,8 +104,15 @@ func InitOtlpTracer(ctx context.Context, getenv func(string) string, defaultServ
 		attribute.String("env", env),
 	)
 
+	bsp := sdktrace.NewBatchSpanProcessor(
+		exporter,
+		sdktrace.WithMaxQueueSize(512),
+		sdktrace.WithMaxExportBatchSize(128),
+		sdktrace.WithBatchTimeout(5*time.Second),
+	)
+
 	tp := sdktrace.NewTracerProvider(
-		sdktrace.WithBatcher(exporter),
+		sdktrace.WithSpanProcessor(bsp),
 		sdktrace.WithResource(res),
 		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.TraceIDRatioBased(sampleRate))),
 	)
