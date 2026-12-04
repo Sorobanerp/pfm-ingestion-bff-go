@@ -931,8 +931,11 @@ func extractStatementPayloadFromRequest(r *http.Request, rawBody []byte) ([]byte
 				if fileName == "" {
 					fileName = part.FileName()
 				}
-				partBytes, readErr := io.ReadAll(part)
+				partBuf := acquirePDFUploadBuffer()
+				_, readErr := io.Copy(partBuf, part)
 				_ = part.Close()
+				partBytes := append([]byte(nil), partBuf.Bytes()...)
+				releasePDFUploadBuffer(partBuf)
 				return partBytes, fileName, readErr
 			}
 			_ = part.Close()

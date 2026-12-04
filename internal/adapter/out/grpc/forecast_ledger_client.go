@@ -74,9 +74,16 @@ func NewEastWestGrpcBridgeClient(coreLedgerURL, forecastEngineURL string) *EastW
 	return &EastWestGrpcBridgeClient{
 		coreLedgerURL:     strings.TrimRight(coreLedgerURL, "/"),
 		forecastEngineURL: strings.TrimRight(forecastEngineURL, "/"),
-		httpClient:        &http.Client{Timeout: DefaultGrpcClientTimeout},
-		cb:                cb,
-		state:             "CLOSED",
+		httpClient: &http.Client{
+			Timeout: DefaultGrpcClientTimeout,
+			Transport: &http.Transport{
+				MaxIdleConns:        16,
+				MaxIdleConnsPerHost: 4,
+				IdleConnTimeout:     30 * time.Second,
+			},
+		},
+		cb:    cb,
+		state: "CLOSED",
 	}
 }
 

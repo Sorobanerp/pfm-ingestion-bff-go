@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/andybalholm/brotli"
@@ -211,8 +212,9 @@ func (s *Server) handleStatementUpload(w http.ResponseWriter, r *http.Request) {
 	secretName := r.Header.Get("X-Statement-Secret-Name")
 
 	r.Body = http.MaxBytesReader(w, r.Body, MaxStatementUploadBytes)
-	rawBody, err := io.ReadAll(r.Body)
-	if err != nil {
+	rawBuf := acquirePDFUploadBuffer()
+	defer releasePDFUploadBuffer(rawBuf)
+	if _, err := io.Copy(rawBuf, r.Body); err != nil {
 		status := http.StatusBadRequest
 		if strings.Contains(err.Error(), "http: request body too large") {
 			status = http.StatusRequestEntityTooLarge
@@ -222,9 +224,7 @@ func (s *Server) handleStatementUpload(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	defer func() {
-		clear(rawBody)
-	}()
+	rawBody := rawBuf.Bytes()
 
 	payloadBytes, fileName, extractErr := extractStatementPayloadFromRequest(r, rawBody)
 	if extractErr != nil {
@@ -676,12 +676,76 @@ func (s *Server) withMiddlewares(next http.Handler) http.Handler {
 	})
 }
 
+const (
+	maxPooledJSONBufCap = 64 * 1024
+	maxPooledPDFBufCap  = 2 * 1024 * 1024
+)
+
+var (
+	jsonBufPool = sync.Pool{
+		New: func() any {
+			return bytes.NewBuffer(make([]byte, 0, 2048))
+		},
+	}
+	gzipBufPool = sync.Pool{
+		New: func() any {
+			return bytes.NewBuffer(make([]byte, 0, 2048))
+		},
+	}
+	pdfUploadBufPool = sync.Pool{
+		New: func() any {
+			return bytes.NewBuffer(make([]byte, 0, 64*1024))
+		},
+	}
+)
+
+func acquireJSONBuffer() *bytes.Buffer {
+	buf := jsonBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	return buf
+}
+
+func releaseJSONBuffer(buf *bytes.Buffer) {
+	if buf == nil {
+		return
+	}
+	if buf.Cap() > maxPooledJSONBufCap {
+		return
+	}
+	buf.Reset()
+	jsonBufPool.Put(buf)
+}
+
+func acquirePDFUploadBuffer() *bytes.Buffer {
+	buf := pdfUploadBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	return buf
+}
+
+func releasePDFUploadBuffer(buf *bytes.Buffer) {
+	if buf == nil {
+		return
+	}
+	// First-Security: explicitly zero backing RAM before returning buffer to sync.Pool
+	raw := buf.Bytes()
+	clear(raw[:cap(raw)])
+	if buf.Cap() > maxPooledPDFBufCap {
+		return
+	}
+	buf.Reset()
+	pdfUploadBufPool.Put(buf)
+}
+
 func writeJSONWithETagAndCompression(w http.ResponseWriter, r *http.Request, status int, data any) {
-	rawJSON, err := json.Marshal(data)
-	if err != nil {
+	jsonBuf := acquireJSONBuffer()
+	defer releaseJSONBuffer(jsonBuf)
+
+	enc := json.NewEncoder(jsonBuf)
+	if err := enc.Encode(data); err != nil {
 		http.Error(w, `{"error":"internal serialization error"}`, http.StatusInternalServerError)
 		return
 	}
+	rawJSON := bytes.TrimSuffix(jsonBuf.Bytes(), []byte("\n"))
 
 	sum := sha256.Sum256(rawJSON)
 	etag := fmt.Sprintf(`"%s"`, hex.EncodeToString(sum[:16]))
@@ -706,11 +770,18 @@ func writeJSONWithETagAndCompression(w http.ResponseWriter, r *http.Request, sta
 	if strings.Contains(acceptEnc, "gzip") {
 		w.Header().Set("Content-Encoding", "gzip")
 		w.WriteHeader(status)
-		var buf bytes.Buffer
-		gw := gzip.NewWriter(&buf)
+		gzBuf := gzipBufPool.Get().(*bytes.Buffer)
+		gzBuf.Reset()
+		defer func() {
+			if gzBuf.Cap() <= maxPooledJSONBufCap {
+				gzBuf.Reset()
+				gzipBufPool.Put(gzBuf)
+			}
+		}()
+		gw := gzip.NewWriter(gzBuf)
 		_, _ = gw.Write(rawJSON)
 		_ = gw.Close()
-		_, _ = w.Write(buf.Bytes()) // nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter
+		_, _ = w.Write(gzBuf.Bytes()) // nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter
 		return
 	}
 
