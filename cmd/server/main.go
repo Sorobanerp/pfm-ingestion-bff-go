@@ -27,9 +27,11 @@ import (
 
 func configureRuntimeMemory() {
 	if strings.TrimSpace(os.Getenv("GOMEMLIMIT")) == "" {
-		debug.SetMemoryLimit(180 * 1024 * 1024)
+		debug.SetMemoryLimit(140 * 1024 * 1024)
 	}
-	debug.SetGCPercent(75)
+	if strings.TrimSpace(os.Getenv("GOGC")) == "" {
+		debug.SetGCPercent(60)
+	}
 }
 
 func main() {
