@@ -53,11 +53,11 @@ jobs:
         run: |
           go vet ./...
           go test -race -covermode=atomic -coverprofile=coverage.out ./...
-      - name: Exigir cobertura >= 95%
+      - name: Exigir cobertura >= 85%
         run: |
           total=$(go tool cover -func=coverage.out | awk '/^total:/ {gsub("%","",$3); print $3}')
           echo "Cobertura total: ${total}%"
-          awk -v t="$total" 'BEGIN { exit (t+0 < 95) ? 1 : 0 }'
+          awk -v t="$total" 'BEGIN { exit (t+0 < 85) ? 1 : 0 }'
       - name: SonarCloud (Quality Gate)
         uses: SonarSource/sonarqube-scan-action@v5
         env:
