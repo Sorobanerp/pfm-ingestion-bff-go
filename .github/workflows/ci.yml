@@ -1,0 +1,28 @@
+name: Quality Gate
+
+on:
+  pull_request:
+    branches: [develop]
+  push:
+    branches: [develop]
+  workflow_dispatch:
+
+concurrency:
+  group: quality-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: read
+  security-events: write
+
+jobs:
+  quality-gate:
+    name: Quality Gate
+    uses: Sorobanerp/pfm-shared-infra/.github/workflows/reusable-backend-quality-gate.yml@develop
+    with:
+      stack: "go"
+      ecr_repository: "pfm/pfm-ingestion-bff-go"
+      build_oci: true
+    secrets: inherit
