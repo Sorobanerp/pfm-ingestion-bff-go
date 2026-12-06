@@ -3,7 +3,6 @@ package http_test
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -12,20 +11,28 @@ import (
 
 	httpin "github.com/dantas-pfm/pfm-ingestion-bff-go/internal/adapter/in/http"
 	grpcout "github.com/dantas-pfm/pfm-ingestion-bff-go/internal/adapter/out/grpc"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func createTestJwt(sub, tenantID, role string) string {
-	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`))
-	claims := map[string]any{
-		"sub":       sub,
-		"tenant_id": tenantID,
-		"role":      role,
+	claims := httpin.AuthClaims{
+		RegisteredClaims: jwt.RegisteredClaims{
+			Subject:   sub,
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+			IssuedAt:  jwt.NewNumericDate(time.Now().Add(-time.Minute)),
+		},
+		Subject:  sub,
+		TenantID: tenantID,
+		Role:     role,
 	}
-	claimsBytes, _ := json.Marshal(claims)
-	payload := base64.RawURLEncoding.EncodeToString(claimsBytes)
-	return header + "." + payload + ".signature"
+	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	signed, err := tok.SignedString([]byte("pfm-local-dev-ephemeral-hs256-key-do-not-use-in-prod"))
+	if err != nil {
+		panic(err)
+	}
+	return signed
 }
 
 func setupMockCoreLedger(t *testing.T) (*httptest.Server, *httpin.Server) {

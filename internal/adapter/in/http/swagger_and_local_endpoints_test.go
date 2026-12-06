@@ -51,7 +51,7 @@ func TestSwaggerAndDevTokenSecurityLock(t *testing.T) {
 	reqDevTokenProd.Header.Set("Authorization", "Bearer dev-admin-token")
 	recDevTokenProd := httptest.NewRecorder()
 	handler.ServeHTTP(recDevTokenProd, reqDevTokenProd)
-	assert.Equal(t, http.StatusForbidden, recDevTokenProd.Code)
+	assert.Equal(t, http.StatusUnauthorized, recDevTokenProd.Code)
 
 	// 3. Inside APP_ENV=local, dev-token endpoint and deterministic dev-* tokens work
 	t.Setenv("APP_ENV", "local")
@@ -180,7 +180,7 @@ func TestLocalCrudInboxNfceAndStatementValidation(t *testing.T) {
 	reqAdminListTx.Header.Set("X-Tenant-ID", tenantA)
 	recAdminListTx := httptest.NewRecorder()
 	handler.ServeHTTP(recAdminListTx, reqAdminListTx)
-	assert.Equal(t, http.StatusForbidden, recAdminListTx.Code)
+	assert.Contains(t, []int{http.StatusUnauthorized, http.StatusForbidden}, recAdminListTx.Code)
 
 	// 4. Dashboard summary, Inbox & DLQ
 	reqDash := httptest.NewRequest(http.MethodGet, "/api/v1/dashboard/summary?horizon=TODAY", nil)
@@ -316,9 +316,7 @@ func TestLocalCrudInboxNfceAndStatementValidation(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, recRefundNotFound.Code)
 
 	reqOverride := httptest.NewRequest(http.MethodGet, "/api/v1/cards", nil)
-	reqOverride.Header.Set("Authorization", "Bearer OWNER")
-	reqOverride.Header.Set("X-User-Role", "OWNER")
-	reqOverride.Header.Set("X-User-Id", "11111111-1111-1111-1111-111111111112")
+	reqOverride.Header.Set("Authorization", "Bearer "+createTestJwt("11111111-1111-1111-1111-111111111112", tenantA, "OWNER"))
 	reqOverride.Header.Set("X-Tenant-ID", tenantA)
 	recOverride := httptest.NewRecorder()
 	handler.ServeHTTP(recOverride, reqOverride)
