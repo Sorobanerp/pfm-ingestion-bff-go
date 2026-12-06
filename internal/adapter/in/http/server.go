@@ -434,17 +434,29 @@ func (s *Server) handleNfceReceiptUpload(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) requireTenantID(w http.ResponseWriter, r *http.Request) (string, bool) {
-	tenantID := strings.TrimSpace(r.Header.Get("X-Tenant-ID"))
-	claims, _ := extractAuthClaims(r)
+	headerTenantID := strings.TrimSpace(r.Header.Get("X-Tenant-ID"))
+	authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+	if !isLocalDevEnvironment() && authHeader == "" {
+		writeJSONWithETagAndCompression(w, r, http.StatusUnauthorized, map[string]string{
+			"error": "missing or invalid authorization header (Bearer token required in production)",
+		})
+		return "", false
+	}
+
+	claims, err := extractAuthClaims(r)
+	if err != nil {
+		writeJSONWithETagAndCompression(w, r, http.StatusUnauthorized, map[string]string{
+			"error": "unauthorized: invalid or expired JWT signature",
+		})
+		return "", false
+	}
+
 	if claims != nil {
-		if claims.TenantID != "" && tenantID != "" && !strings.EqualFold(claims.TenantID, tenantID) {
+		if claims.TenantID != "" && headerTenantID != "" && !strings.EqualFold(claims.TenantID, headerTenantID) {
 			writeJSONWithETagAndCompression(w, r, http.StatusForbidden, map[string]string{
 				"error": "forbidden: JWT claims.tenant_id does not match X-Tenant-ID header (OWASP A01 Zero-Trust)",
 			})
 			return "", false
-		}
-		if tenantID == "" && claims.TenantID != "" {
-			tenantID = claims.TenantID
 		}
 		if claims.Role == "VIEWER" && (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete) {
 			writeJSONWithETagAndCompression(w, r, http.StatusForbidden, map[string]string{
@@ -453,15 +465,19 @@ func (s *Server) requireTenantID(w http.ResponseWriter, r *http.Request) (string
 			return "", false
 		}
 	}
-	if !isLocalDevEnvironment() && strings.TrimSpace(r.Header.Get("Authorization")) == "" {
-		writeJSONWithETagAndCompression(w, r, http.StatusUnauthorized, map[string]string{
-			"error": "missing or invalid authorization header (Bearer token required in production)",
-		})
-		return "", false
+
+	// Zero-Trust: tenant_id is extracted EXCLUSIVELY from verified JWT claims when Authorization is present
+	// (or in non-local environments). An external X-Tenant-ID header can never forge or override tenant_id.
+	var tenantID string
+	if claims != nil && claims.TenantID != "" {
+		tenantID = strings.TrimSpace(claims.TenantID)
+	} else if authHeader == "" && isLocalDevEnvironment() {
+		tenantID = headerTenantID
 	}
+
 	if tenantID == "" || !reUUID.MatchString(tenantID) {
 		writeJSONWithETagAndCompression(w, r, http.StatusUnauthorized, map[string]string{
-			"error": "missing or invalid X-Tenant-ID UUID header (Zero-Trust ADR-006)",
+			"error": "missing or invalid verified tenant_id claim (Zero-Trust ADR-006)",
 		})
 		return "", false
 	}

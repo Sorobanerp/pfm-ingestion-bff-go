@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -106,6 +107,7 @@ func NewSefazNfceScraper(forwarder CoreLedgerReceiptForwarderPort) *SefazNfceScr
 		httpClient: &http.Client{
 			Timeout: DefaultSefazTimeout,
 			Transport: &http.Transport{
+				TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
 				MaxIdleConns:        8,
 				MaxIdleConnsPerHost: 4,
 				IdleConnTimeout:     30 * time.Second,
@@ -366,6 +368,7 @@ func NewHttpGrpcBridgeForwarder(endpointURL string) *HttpGrpcBridgeForwarder {
 		client: &http.Client{
 			Timeout: 3 * time.Second,
 			Transport: &http.Transport{
+				TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
 				MaxIdleConns:        8,
 				MaxIdleConnsPerHost: 4,
 				IdleConnTimeout:     30 * time.Second,
