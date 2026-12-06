@@ -83,7 +83,7 @@ func MaskSensitivePII(raw string) string {
 	return masked
 }
 
-func FormatStructuredJSONLog(service, level, msg, traceparent string) string {
+func FormatStructuredJSONLog(service, env, version, tenantID, level, msg, traceparent string) string {
 	tp := EnsureTraceparent(traceparent)
 	parts := strings.Split(tp, "-")
 	lvl := strings.ToUpper(strings.TrimSpace(level))
@@ -92,9 +92,15 @@ func FormatStructuredJSONLog(service, level, msg, traceparent string) string {
 	}
 	payload := map[string]string{
 		"level":       lvl,
+		"service":     service,
+		"env":         env,
+		"version":     version,
+		"tenant_id":   tenantID,
 		"dd.service":  service,
-		"dd.env":      "production",
-		"dd.version":  "0.1.0",
+		"dd.env":      env,
+		"dd.version":  version,
+		"trace_id":    parts[1],
+		"span_id":     parts[2],
 		"dd.trace_id": parts[1],
 		"dd.span_id":  parts[2],
 		"traceparent": tp,

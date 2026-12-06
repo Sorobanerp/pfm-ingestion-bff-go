@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/dantas-pfm/pfm-ingestion-bff-go/internal/domain"
+	"github.com/dantas-pfm/pfm-ingestion-bff-go/internal/observability"
 	kafkago "github.com/segmentio/kafka-go"
 	"github.com/segmentio/kafka-go/sasl/scram"
 )
@@ -32,6 +33,8 @@ type StatementExtractedKafkaEvent struct {
 	TotalInstallments  int    `json:"total_installments"`
 	Kind               string `json:"kind"`
 	OccurredAt         string `json:"occurred_at"`
+	TraceID            string `json:"trace_id,omitempty"`
+	Traceparent        string `json:"traceparent,omitempty"`
 }
 
 // MessageWriter abstracts kafka-go Writer for unit testing and production Kafka brokers.
@@ -76,16 +79,21 @@ func NewUpstashStatementEventProducer(cfg KafkaConfig) (*StatementEventProducer,
 		topic = TopicStatementRawExtracted
 	}
 	w := &kafkago.Writer{
-		Addr:         kafkago.TCP(cfg.Brokers...),
-		Topic:        topic,
-		Balancer:     &kafkago.Hash{},
-		BatchTimeout: 10 * time.Millisecond,
-		RequiredAcks: kafkago.RequireAll,
+		Addr:                   kafkago.TCP(cfg.Brokers...),
+		Topic:                  topic,
+		Balancer:               &kafkago.Hash{},
+		BatchTimeout:           10 * time.Millisecond,
+		RequiredAcks:           kafkago.RequireAll,
+		AllowAutoTopicCreation: true,
 	}
 	if cfg.UseSASLSSL {
-		mechanism, err := scram.Mechanism(scram.SHA256, cfg.Username, cfg.Password)
+		algo := scram.SHA256
+		if strings.EqualFold(strings.TrimSpace(os.Getenv("KAFKA_SASL_MECHANISM")), "SCRAM-SHA-512") {
+			algo = scram.SHA512
+		}
+		mechanism, err := scram.Mechanism(algo, cfg.Username, cfg.Password)
 		if err != nil {
-			return nil, fmt.Errorf("failed to create SCRAM-SHA-256 mechanism: %w", err)
+			return nil, fmt.Errorf("failed to create SCRAM mechanism: %w", err)
 		}
 		w.Transport = &kafkago.Transport{
 			SASL: mechanism,
@@ -95,17 +103,28 @@ func NewUpstashStatementEventProducer(cfg KafkaConfig) (*StatementEventProducer,
 	return &StatementEventProducer{writer: w}, nil
 }
 
-// NewStatementEventProducerFromEnv builds a Kafka producer from environment variables (supporting SASL_SSL for Upstash).
+// NewStatementEventProducerFromEnv builds a Kafka producer from environment variables (supporting SASL_SSL for Redpanda Serverless).
 func NewStatementEventProducerFromEnv(brokers []string) (*StatementEventProducer, error) {
+	username := firstNonEmpty(os.Getenv("KAFKA_USERNAME"), os.Getenv("KAFKA_SASL_USERNAME"))
+	password := firstNonEmpty(os.Getenv("KAFKA_PASSWORD"), os.Getenv("KAFKA_SASL_PASSWORD"))
 	protocol := strings.ToUpper(strings.TrimSpace(os.Getenv("KAFKA_SECURITY_PROTOCOL")))
-	useSASL := protocol == "SASL_SSL"
+	useSASL := protocol == "SASL_SSL" || (username != "" && password != "")
 	return NewUpstashStatementEventProducer(KafkaConfig{
 		Brokers:    brokers,
 		Topic:      TopicStatementRawExtracted,
-		Username:   os.Getenv("KAFKA_SASL_USERNAME"),
-		Password:   os.Getenv("KAFKA_SASL_PASSWORD"),
+		Username:   username,
+		Password:   password,
 		UseSASLSSL: useSASL,
 	})
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
 }
 
 func NewStatementEventProducerWithWriter(writer MessageWriter) *StatementEventProducer {
@@ -122,6 +141,8 @@ func (p *StatementEventProducer) PublishStatementTransactions(
 
 	msgs := make([]kafkago.Message, 0, len(statement.Transactions))
 	nowISO := time.Now().UTC().Format(time.RFC3339)
+	traceparent := observability.OutboundTraceparent(ctx)
+	traceID, _ := observability.TraceIDs(traceparent)
 
 	for _, tx := range statement.Transactions {
 		evt := StatementExtractedKafkaEvent{
@@ -138,6 +159,8 @@ func (p *StatementEventProducer) PublishStatementTransactions(
 			TotalInstallments:  tx.TotalInstallments,
 			Kind:               string(tx.Kind),
 			OccurredAt:         nowISO,
+			TraceID:            traceID,
+			Traceparent:        traceparent,
 		}
 		payload, err := json.Marshal(evt)
 		if err != nil {
@@ -151,6 +174,7 @@ func (p *StatementEventProducer) PublishStatementTransactions(
 				{Key: "tenant_id", Value: []byte(tx.TenantID)},
 				{Key: "idempotency_key", Value: []byte(tx.IdempotencyKey)},
 				{Key: "schema_version", Value: []byte("1.0.0")},
+				{Key: observability.TraceparentHeader, Value: []byte(traceparent)},
 			},
 		})
 	}

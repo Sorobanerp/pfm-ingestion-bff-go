@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dantas-pfm/pfm-ingestion-bff-go/internal/observability"
 	"github.com/shopspring/decimal"
 )
 
@@ -104,6 +105,11 @@ func NewSefazNfceScraper(forwarder CoreLedgerReceiptForwarderPort) *SefazNfceScr
 	return &SefazNfceScraper{
 		httpClient: &http.Client{
 			Timeout: DefaultSefazTimeout,
+			Transport: &http.Transport{
+				MaxIdleConns:        8,
+				MaxIdleConnsPerHost: 4,
+				IdleConnTimeout:     30 * time.Second,
+			},
 		},
 		forwarder:        forwarder,
 		timeout:          DefaultSefazTimeout,
@@ -195,7 +201,7 @@ func (s *SefazNfceScraper) ScrapeAndForward(
 			}
 
 			// Exponential Backoff + Jitter
-			backoff := time.Duration(1<<attempt)*15*time.Millisecond + time.Duration(rand.IntN(15))*time.Millisecond
+			backoff := time.Duration(1<<attempt)*15*time.Millisecond + time.Duration(rand.IntN(15))*time.Millisecond // #nosec G404 -- non-cryptographic retry backoff jitter
 			time.Sleep(backoff)
 		}
 	}
@@ -357,7 +363,14 @@ type HttpGrpcBridgeForwarder struct {
 func NewHttpGrpcBridgeForwarder(endpointURL string) *HttpGrpcBridgeForwarder {
 	return &HttpGrpcBridgeForwarder{
 		endpointURL: strings.TrimRight(endpointURL, "/"),
-		client:      &http.Client{Timeout: 3 * time.Second},
+		client: &http.Client{
+			Timeout: 3 * time.Second,
+			Transport: &http.Transport{
+				MaxIdleConns:        8,
+				MaxIdleConnsPerHost: 4,
+				IdleConnTimeout:     30 * time.Second,
+			},
+		},
 	}
 }
 
@@ -383,6 +396,7 @@ func (f *HttpGrpcBridgeForwarder) ForwardReceipt(
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Tenant-ID", receipt.TenantID)
+	observability.InjectTraceparent(ctx, req.Header)
 
 	resp, err := f.client.Do(req)
 	if err != nil {

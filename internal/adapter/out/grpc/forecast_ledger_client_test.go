@@ -114,10 +114,9 @@ func TestEastWestGrpcBridgeClient_CoreLedger500(t *testing.T) {
 	client := NewEastWestGrpcBridgeClient(srvErr.URL, "")
 	ctx := context.Background()
 
-	// Even if core ledger returns 500, FetchDashboardSummary handles error and computes executive dashboard
-	res, err := client.FetchDashboardSummary(ctx, "tenant-err", "ALL")
-	require.NoError(t, err)
-	assert.NotNil(t, res)
+	// When Core Ledger returns 500, FetchDashboardSummary propagates the error instead of returning fake mock numbers
+	_, err := client.FetchDashboardSummary(ctx, "tenant-err", "ALL")
+	require.Error(t, err)
 }
 
 func TestSimulateContract_EdgeCasesAnd500(t *testing.T) {
@@ -132,7 +131,7 @@ func TestSimulateContract_EdgeCasesAnd500(t *testing.T) {
 	// 1. Forecast returns 500 (line 155), negative extra amount (line 168), term < 1 (line 172)
 	req1 := ContractSimulateRequest{
 		OutstandingBalance:      "10000.00",
-		RemainingInstallments:   0, // term < 1
+		RemainingInstallments:   0,        // term < 1
 		ExtraAmortizationAmount: "-50.00", // negative extra
 		PrepaymentStrategy:      "REDUCE_TERM",
 	}

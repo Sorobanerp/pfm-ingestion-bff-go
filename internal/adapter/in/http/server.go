@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/andybalholm/brotli"
@@ -23,6 +24,10 @@ import (
 	"github.com/dantas-pfm/pfm-ingestion-bff-go/internal/domain"
 	"github.com/dantas-pfm/pfm-ingestion-bff-go/internal/observability"
 	"github.com/shopspring/decimal"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -207,8 +212,9 @@ func (s *Server) handleStatementUpload(w http.ResponseWriter, r *http.Request) {
 	secretName := r.Header.Get("X-Statement-Secret-Name")
 
 	r.Body = http.MaxBytesReader(w, r.Body, MaxStatementUploadBytes)
-	rawBody, err := io.ReadAll(r.Body)
-	if err != nil {
+	rawBuf := acquirePDFUploadBuffer()
+	defer releasePDFUploadBuffer(rawBuf)
+	if _, err := io.Copy(rawBuf, r.Body); err != nil {
 		status := http.StatusBadRequest
 		if strings.Contains(err.Error(), "http: request body too large") {
 			status = http.StatusRequestEntityTooLarge
@@ -218,9 +224,7 @@ func (s *Server) handleStatementUpload(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	defer func() {
-		clear(rawBody)
-	}()
+	rawBody := rawBuf.Bytes()
 
 	payloadBytes, fileName, extractErr := extractStatementPayloadFromRequest(r, rawBody)
 	if extractErr != nil {
@@ -326,6 +330,39 @@ func (s *Server) handleNfceReceiptUpload(w http.ResponseWriter, r *http.Request)
 			writeJSONWithETagAndCompression(w, r, http.StatusBadRequest, map[string]string{
 				"error": "invalid SEFAZ NFC-e access_key: must have exactly 44 digits",
 			})
+			return
+		}
+		if s.eastWestClient != nil && s.eastWestClient.HasCoreLedger() {
+			ledgerItems := make([]map[string]any, 0, len(req.Items))
+			for _, it := range req.Items {
+				ledgerItems = append(ledgerItems, map[string]any{
+					"ean":         it.EAN,
+					"description": it.Description,
+					"quantity":    it.Quantity,
+					"unitPrice":   it.UnitPrice,
+				})
+			}
+			res, err := s.eastWestClient.IngestReceipt(r.Context(), tenantID, map[string]any{
+				"accessKey":      accessKey,
+				"merchantName":   req.MerchantName,
+				"totalAmount":    req.TotalAmount,
+				"currency":       "BRL",
+				"idempotencyKey": req.IdempotencyKey,
+				"items":          ledgerItems,
+			})
+			if err != nil {
+				writeUpstreamError(w, r, err)
+				return
+			}
+			res["tenant_id"] = tenantID
+			res["access_key"] = accessKey
+			res["merchant_name"] = req.MerchantName
+			res["total_amount"] = req.TotalAmount
+			res["items_ingested"] = res["itemsIngested"]
+			res["inflation_alerts"] = res["inflationAlerts"]
+			res["status"] = "INGESTED_WITH_SKU_INFLATION_TRACKING"
+			res["source"] = "core-ledger-rds"
+			writeJSONWithETagAndCompression(w, r, http.StatusOK, res)
 			return
 		}
 		nfceStoreKey := tenantID + ":" + accessKey
@@ -440,7 +477,7 @@ func (s *Server) requireTenantID(w http.ResponseWriter, r *http.Request) (string
 
 type statusCaptureResponseWriter struct {
 	http.ResponseWriter
-	statusCode int
+	statusCode  int
 	respPreview bytes.Buffer
 }
 
@@ -559,10 +596,39 @@ func (s *Server) withMiddlewares(next http.Handler) http.Handler {
 			reqPreview = "[BINARY_STREAM:" + r.Header.Get("X-File-Name") + "]"
 		}
 
-		crw := &statusCaptureResponseWriter{ResponseWriter: w, statusCode: http.StatusOK}
-		next.ServeHTTP(crw, r)
+		extractedCtx := otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header))
+		spanCtx, span := otel.Tracer("pfm-ingestion-bff-go").Start(
+			extractedCtx,
+			r.Method+" "+r.URL.Path,
+			trace.WithSpanKind(trace.SpanKindServer),
+			trace.WithAttributes(
+				attribute.String("http.request.method", r.Method),
+				attribute.String("url.path", r.URL.Path),
+				attribute.String("pfm.tenant_id", r.Header.Get("X-Tenant-ID")),
+			),
+		)
+		defer span.End()
 
-		level := "DEBUG"
+		tp := observability.PropagateTraceHeaders(r, w.Header())
+		if sc := span.SpanContext(); sc.IsValid() {
+			tp = fmt.Sprintf("00-%s-%s-01", sc.TraceID().String(), sc.SpanID().String())
+			w.Header().Set("traceparent", tp)
+		}
+		spanCtx = observability.WithTraceparent(spanCtx, tp)
+		if tid := strings.TrimSpace(r.Header.Get("X-Tenant-ID")); tid != "" {
+			spanCtx = observability.WithTenant(spanCtx, tid)
+		}
+
+		crw := &statusCaptureResponseWriter{ResponseWriter: w, statusCode: http.StatusOK}
+		next.ServeHTTP(crw, r.WithContext(spanCtx))
+		span.SetAttributes(attribute.Int("http.response.status_code", crw.statusCode))
+
+		// Skip noisy 200 OK healthcheck logs to preserve Grafana Loki 50 GB/month free quota
+		if r.URL.Path == "/health" && crw.statusCode == http.StatusOK {
+			return
+		}
+
+		level := "INFO"
 		if crw.statusCode >= 500 {
 			level = "ERROR"
 		} else if crw.statusCode >= 400 {
@@ -572,25 +638,34 @@ func (s *Server) withMiddlewares(next http.Handler) http.Handler {
 		if envName == "" {
 			envName = "local"
 		}
+		tpParts := strings.Split(tp, "-")
 		traceID := r.Header.Get("X-Datadog-Trace-ID")
-		if traceID == "" {
+		spanID := ""
+		if len(tpParts) >= 3 {
+			traceID = tpParts[1]
+			spanID = tpParts[2]
+		} else if traceID == "" {
 			traceID = fmt.Sprintf("%d", start.UnixNano())
 		}
 
 		logEntry := map[string]any{
-			"timestamp":                time.Now().UTC().Format(time.RFC3339Nano),
-			"level":                    level,
-			"service":                  "pfm-ingestion-bff-go",
-			"env":                      envName,
-			"cloudwatch_logs_enabled":  false,
-			"dd.trace_id":              traceID,
-			"tenant_id":                r.Header.Get("X-Tenant-ID"),
-			"http.method":              r.Method,
-			"http.url":                 r.URL.RequestURI(),
-			"http.status_code":         crw.statusCode,
-			"http.auth_header_masked":  maskAuthorizationHeader(r.Header.Get("Authorization")),
-			"duration_ms":              time.Since(start).Milliseconds(),
-			"payload_preview":          reqPreview,
+			"timestamp":               time.Now().UTC().Format(time.RFC3339Nano),
+			"level":                   level,
+			"service":                 "pfm-ingestion-bff-go",
+			"env":                     envName,
+			"cloudwatch_logs_enabled": false,
+			"trace_id":                traceID,
+			"span_id":                 spanID,
+			"dd.trace_id":             traceID,
+			"dd.span_id":              spanID,
+			"traceparent":             tp,
+			"tenant_id":               r.Header.Get("X-Tenant-ID"),
+			"http.method":             r.Method,
+			"http.url":                r.URL.RequestURI(),
+			"http.status_code":        crw.statusCode,
+			"http.auth_header_masked": maskAuthorizationHeader(r.Header.Get("Authorization")),
+			"duration_ms":             time.Since(start).Milliseconds(),
+			"payload_preview":         reqPreview,
 		}
 		if crw.statusCode >= 400 {
 			logEntry["error.stack"] = observability.MaskSensitivePII(crw.respPreview.String())
@@ -601,12 +676,76 @@ func (s *Server) withMiddlewares(next http.Handler) http.Handler {
 	})
 }
 
+const (
+	maxPooledJSONBufCap = 64 * 1024
+	maxPooledPDFBufCap  = 2 * 1024 * 1024
+)
+
+var (
+	jsonBufPool = sync.Pool{
+		New: func() any {
+			return bytes.NewBuffer(make([]byte, 0, 2048))
+		},
+	}
+	gzipBufPool = sync.Pool{
+		New: func() any {
+			return bytes.NewBuffer(make([]byte, 0, 2048))
+		},
+	}
+	pdfUploadBufPool = sync.Pool{
+		New: func() any {
+			return bytes.NewBuffer(make([]byte, 0, 64*1024))
+		},
+	}
+)
+
+func acquireJSONBuffer() *bytes.Buffer {
+	buf := jsonBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	return buf
+}
+
+func releaseJSONBuffer(buf *bytes.Buffer) {
+	if buf == nil {
+		return
+	}
+	if buf.Cap() > maxPooledJSONBufCap {
+		return
+	}
+	buf.Reset()
+	jsonBufPool.Put(buf)
+}
+
+func acquirePDFUploadBuffer() *bytes.Buffer {
+	buf := pdfUploadBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	return buf
+}
+
+func releasePDFUploadBuffer(buf *bytes.Buffer) {
+	if buf == nil {
+		return
+	}
+	// First-Security: explicitly zero backing RAM before returning buffer to sync.Pool
+	raw := buf.Bytes()
+	clear(raw[:cap(raw)])
+	if buf.Cap() > maxPooledPDFBufCap {
+		return
+	}
+	buf.Reset()
+	pdfUploadBufPool.Put(buf)
+}
+
 func writeJSONWithETagAndCompression(w http.ResponseWriter, r *http.Request, status int, data any) {
-	rawJSON, err := json.Marshal(data)
-	if err != nil {
+	jsonBuf := acquireJSONBuffer()
+	defer releaseJSONBuffer(jsonBuf)
+
+	enc := json.NewEncoder(jsonBuf)
+	if err := enc.Encode(data); err != nil {
 		http.Error(w, `{"error":"internal serialization error"}`, http.StatusInternalServerError)
 		return
 	}
+	rawJSON := bytes.TrimSuffix(jsonBuf.Bytes(), []byte("\n"))
 
 	sum := sha256.Sum256(rawJSON)
 	etag := fmt.Sprintf(`"%s"`, hex.EncodeToString(sum[:16]))
@@ -631,11 +770,18 @@ func writeJSONWithETagAndCompression(w http.ResponseWriter, r *http.Request, sta
 	if strings.Contains(acceptEnc, "gzip") {
 		w.Header().Set("Content-Encoding", "gzip")
 		w.WriteHeader(status)
-		var buf bytes.Buffer
-		gw := gzip.NewWriter(&buf)
+		gzBuf := gzipBufPool.Get().(*bytes.Buffer)
+		gzBuf.Reset()
+		defer func() {
+			if gzBuf.Cap() <= maxPooledJSONBufCap {
+				gzBuf.Reset()
+				gzipBufPool.Put(gzBuf)
+			}
+		}()
+		gw := gzip.NewWriter(gzBuf)
 		_, _ = gw.Write(rawJSON)
 		_ = gw.Close()
-		_, _ = w.Write(buf.Bytes()) // nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter
+		_, _ = w.Write(gzBuf.Bytes()) // nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter
 		return
 	}
 
