@@ -250,6 +250,17 @@ func TestEastWestGrpcBridgeClient_BearerForwardingTLSAndLedgerMethods(t *testing
 	ctxWithUser := WithBearerToken(context.Background(), "user-signed-jwt")
 	assert.Equal(t, "user-signed-jwt", BearerTokenFromContext(ctxWithUser))
 	assert.Equal(t, "", BearerTokenFromContext(nil))
+	assert.Equal(t, "", BearerTokenFromContext(WithBearerToken(context.Background(), "   ")))
+	assert.Equal(t, "", formatBearerHeader("  "))
+	assert.Equal(t, "Bearer already-prefixed", formatBearerHeader("Bearer already-prefixed"))
+
+	// Env fallback INTERNAL_SERVICE_TOKEN + empty auth header branch
+	t.Setenv("EAST_WEST_SERVICE_TOKEN", "")
+	t.Setenv("INTERNAL_SERVICE_TOKEN", "internal-svc-tok")
+	envClient := NewEastWestGrpcBridgeClient(srv.URL, "")
+	assert.Equal(t, "Bearer internal-svc-tok", envClient.resolveOutboundAuthHeader(context.Background()))
+	envClient.WithServiceToken("")
+	assert.Equal(t, "", envClient.resolveOutboundAuthHeader(context.Background()))
 
 	summary, err := client.FetchDashboardSummary(ctxWithUser, "t1", "OWNER")
 	require.NoError(t, err)

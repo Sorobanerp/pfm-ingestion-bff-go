@@ -17,7 +17,7 @@ Todas as alterações notáveis neste repositório são documentadas neste arqui
 - **TLS 1.2+ Estrito:** Configuração explícita de `MinVersion: tls.VersionTLS12` (sem `InsecureSkipVerify`) em todos os transportes HTTP/gRPC do BFF.
 
 ### Testing
-- Ampliação da suíte unitária com `-race` cobrindo validação JWT (`RS256`/`ES256`/`HS256`/`alg=none`/`aud`/`iss`), anti-spoofing, encaminhamento de Bearer token, TLS 1.2+ e observabilidade OTLP, atingindo **92.7%** de cobertura total (>= 90.0%).
+- Ampliação da suíte unitária com `-race` cobrindo validação JWT (`RS256`/`ES256`/`HS256`/`alg=none`/`aud`/`iss`), anti-spoofing, encaminhamento de Bearer token, TLS 1.2+ e observabilidade OTLP, atingindo **92.9%** de cobertura total (>= 90.0%).
 
 ---
 

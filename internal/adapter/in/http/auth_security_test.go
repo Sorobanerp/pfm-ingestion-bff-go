@@ -283,6 +283,10 @@ func TestAuth_ValidatesAudienceIssuerAndRejectsUnexpectedAlg(t *testing.T) {
 	srv.Handler().ServeHTTP(rrHS384, reqHS384)
 	assert.Equal(t, http.StatusUnauthorized, rrHS384.Code)
 
+	// Direct defense-in-depth check on resolveJWTVerificationKey for alg=none
+	_, noneErr := resolveJWTVerificationKey(&jwt.Token{Method: jwt.SigningMethodNone})
+	assert.Error(t, noneErr)
+
 	// Missing Authorization header in prod rejected (401)
 	reqNoAuth := httptest.NewRequest(http.MethodGet, "/api/v1/cards", nil)
 	reqNoAuth.Header.Set("X-Tenant-ID", "11111111-1111-1111-1111-111111111111")
