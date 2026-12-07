@@ -2,6 +2,7 @@ package grpcout
 
 import (
 	"context"
+	"crypto/tls"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -217,4 +218,73 @@ func TestEastWestGrpcBridgeClient_AllAdminAndProfileMethods(t *testing.T) {
 	}
 	_, err = c400.ChangeTenantPlan(ctx, "t1", "FREE")
 	assert.ErrorIs(t, err, ErrEastWestCircuitOpen)
+}
+
+func TestEastWestGrpcBridgeClient_BearerForwardingTLSAndLedgerMethods(t *testing.T) {
+	var seenAuth []string
+	var seenPaths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAuth = append(seenAuth, r.Header.Get("Authorization"))
+		seenPaths = append(seenPaths, r.URL.Path)
+		w.WriteHeader(http.StatusOK)
+		if r.URL.Path == "/pfm.v1.CoreLedgerService/GetTenantFinancialSummary" {
+			_, _ = w.Write([]byte(`{"overcommittedAlertTriggered":true}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"OK"}`))
+	}))
+	defer srv.Close()
+
+	client := NewEastWestGrpcBridgeClient(srv.URL, srv.URL).WithServiceToken("svc-jwt-token")
+	assert.True(t, client.HasCoreLedger())
+	assert.False(t, NewEastWestGrpcBridgeClient("", "").HasCoreLedger())
+
+	// Verify TLS 1.2+ and InsecureSkipVerify=false on transport
+	tr, ok := client.httpClient.Transport.(*http.Transport)
+	require.True(t, ok)
+	require.NotNil(t, tr.TLSClientConfig)
+	assert.GreaterOrEqual(t, tr.TLSClientConfig.MinVersion, uint16(tls.VersionTLS12))
+	assert.False(t, tr.TLSClientConfig.InsecureSkipVerify)
+
+	// Context bearer token overrides service fallback token
+	ctxWithUser := WithBearerToken(context.Background(), "user-signed-jwt")
+	assert.Equal(t, "user-signed-jwt", BearerTokenFromContext(ctxWithUser))
+	assert.Equal(t, "", BearerTokenFromContext(nil))
+
+	summary, err := client.FetchDashboardSummary(ctxWithUser, "t1", "OWNER")
+	require.NoError(t, err)
+	assert.Equal(t, "RED", summary["trafficLight"])
+	assert.Equal(t, "core-ledger-rds", summary["source"])
+
+	_, err = client.CreateCreditCard(ctxWithUser, "t1", map[string]any{"last4": "4242"})
+	require.NoError(t, err)
+	_, err = client.ListCreditCards(ctxWithUser, "t1")
+	require.NoError(t, err)
+	_, err = client.RecordTransaction(ctxWithUser, "t1", map[string]any{"amount": "10.00"})
+	require.NoError(t, err)
+	_, err = client.RefundTransaction(ctxWithUser, "t1", "tx-1", "idem-1")
+	require.NoError(t, err)
+	_, err = client.ListTransactions(ctxWithUser, "t1")
+	require.NoError(t, err)
+	_, err = client.IngestReceipt(ctxWithUser, "t1", map[string]any{"accessKey": "123"})
+	require.NoError(t, err)
+	_, err = client.CreateTenant(context.Background(), "t1", "Acme", "owner@acme.com", "", "PRO")
+	require.NoError(t, err)
+
+	// SimulateContract also forwards bearer token
+	_, err = client.SimulateContract(ctxWithUser, ContractSimulateRequest{
+		TenantID:           "t1",
+		OutstandingBalance: "10000.00",
+	})
+	require.NoError(t, err)
+
+	require.GreaterOrEqual(t, len(seenAuth), 9)
+	assert.Equal(t, "Bearer user-signed-jwt", seenAuth[0])
+	assert.Equal(t, "Bearer svc-jwt-token", seenAuth[7]) // CreateTenant used background ctx -> fallback service token
+	assert.Equal(t, "Bearer user-signed-jwt", seenAuth[8])
+
+	// Verify UpstreamHTTPError formatting
+	upErr := &UpstreamHTTPError{StatusCode: http.StatusConflict, Message: "duplicate"}
+	assert.Contains(t, upErr.Error(), "409")
+	assert.Contains(t, upErr.Error(), "duplicate")
 }
