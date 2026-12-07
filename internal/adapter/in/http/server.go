@@ -106,12 +106,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PUT /api/v1/admin/tenants/{tenant_id}/status", s.handleAdminUpdateSubscriptionStatus)
 	s.mux.HandleFunc("GET /api/v1/admin/metrics", s.handleAdminPlatformMetrics)
 
-	// User Profile & Family endpoints (US-13)
+	// Single-Owner PF/PJ User Profile endpoints (v2.0.0)
 	s.mux.HandleFunc("GET /api/v1/profile", s.handleGetProfile)
 	s.mux.HandleFunc("PUT /api/v1/profile", s.handleUpdateProfile)
-	s.mux.HandleFunc("GET /api/v1/profile/members", s.handleListFamilyMembers)
-	s.mux.HandleFunc("POST /api/v1/profile/members", s.handleInviteFamilyMember)
-	s.mux.HandleFunc("DELETE /api/v1/profile/members/{member_id}", s.handleRemoveFamilyMember)
 	s.mux.HandleFunc("GET /api/v1/profile/budgets", s.handleGetCategoryBudgets)
 	s.mux.HandleFunc("POST /api/v1/profile/budgets", s.handleSetCategoryBudget)
 	s.mux.HandleFunc("POST /api/v1/profile/cards/{card_id}/pdf-password", s.handleSetCardPdfPassword)
@@ -136,7 +133,7 @@ func (s *Server) handleDashboardSummary(w http.ResponseWriter, r *http.Request) 
 	}
 	scope := strings.TrimSpace(r.URL.Query().Get("scope"))
 	if scope == "" {
-		scope = "FAMILY"
+		scope = "OWNER"
 	}
 	summary, err := s.eastWestClient.FetchDashboardSummary(r.Context(), tenantID, scope)
 	if err != nil {
@@ -939,92 +936,45 @@ func (s *Server) handleGetProfile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
-	claims, ok := s.requireFamilyOwnerOrMember(w, r)
-	if !ok {
-		return
-	}
-	var req struct {
-		FullName      string `json:"full_name"`
-		FullNameCamel string `json:"fullName"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
-		writeJSONWithETagAndCompression(w, r, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
-		return
-	}
-	fullName := req.FullName
-	if fullName == "" {
-		fullName = req.FullNameCamel
-	}
-	res, err := s.eastWestClient.UpdateUserProfile(r.Context(), claims.TenantID, claims.Subject, fullName)
-	if err != nil {
-		writeEastWestError(w, r, err)
-		return
-	}
-	writeJSONWithETagAndCompression(w, r, http.StatusOK, res)
-}
-
-func (s *Server) handleListFamilyMembers(w http.ResponseWriter, r *http.Request) {
 	claims, ok := s.requireProfileUser(w, r)
 	if !ok {
 		return
 	}
-	res, err := s.eastWestClient.ListFamilyMembers(r.Context(), claims.TenantID)
-	if err != nil {
-		writeEastWestError(w, r, err)
-		return
-	}
-	writeJSONWithETagAndCompression(w, r, http.StatusOK, res)
-}
-
-func (s *Server) handleInviteFamilyMember(w http.ResponseWriter, r *http.Request) {
-	claims, ok := s.requireFamilyOwnerOrMember(w, r)
-	if !ok {
-		return
-	}
 	var req struct {
-		Email                  string `json:"email"`
-		FullName               string `json:"full_name"`
-		FullNameCamel          string `json:"fullName"`
-		Role                   string `json:"role"`
-		SpendingAllowance      string `json:"spending_allowance"`
-		SpendingAllowanceCamel string `json:"spendingAllowance"`
+		DisplayName      string `json:"display_name"`
+		DisplayNameCamel string `json:"displayName"`
+		HolderType       string `json:"holder_type"`
+		HolderTypeCamel  string `json:"holderType"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
 		writeJSONWithETagAndCompression(w, r, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
 		return
 	}
-	fullName := req.FullName
-	if fullName == "" {
-		fullName = req.FullNameCamel
+	displayName := strings.TrimSpace(req.DisplayName)
+	if displayName == "" {
+		displayName = strings.TrimSpace(req.DisplayNameCamel)
 	}
-	allowance := req.SpendingAllowance
-	if allowance == "" {
-		allowance = req.SpendingAllowanceCamel
+	if displayName == "" {
+		writeJSONWithETagAndCompression(w, r, http.StatusBadRequest, map[string]string{"error": "display_name is required"})
+		return
 	}
-	res, err := s.eastWestClient.InviteFamilyMember(r.Context(), claims.TenantID, req.Email, fullName, req.Role, allowance)
+	holderType := strings.ToUpper(strings.TrimSpace(req.HolderType))
+	if holderType == "" {
+		holderType = strings.ToUpper(strings.TrimSpace(req.HolderTypeCamel))
+	}
+	if holderType == "" {
+		holderType = "PF"
+	}
+	if holderType != "PF" && holderType != "PJ" {
+		writeJSONWithETagAndCompression(w, r, http.StatusBadRequest, map[string]string{"error": "holder_type must be PF or PJ"})
+		return
+	}
+	res, err := s.eastWestClient.UpdateUserProfile(r.Context(), claims.TenantID, claims.Subject, displayName, holderType)
 	if err != nil {
 		writeEastWestError(w, r, err)
 		return
 	}
-	writeJSONWithETagAndCompression(w, r, http.StatusCreated, res)
-}
-
-func (s *Server) handleRemoveFamilyMember(w http.ResponseWriter, r *http.Request) {
-	claims, ok := s.requireFamilyOwnerOrMember(w, r)
-	if !ok {
-		return
-	}
-	memberID := r.PathValue("member_id")
-	if memberID == "" || !reUUID.MatchString(memberID) {
-		writeJSONWithETagAndCompression(w, r, http.StatusBadRequest, map[string]string{"error": "invalid member_id UUID"})
-		return
-	}
-	_, err := s.eastWestClient.RemoveFamilyMember(r.Context(), claims.TenantID, memberID)
-	if err != nil {
-		writeEastWestError(w, r, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
+	writeJSONWithETagAndCompression(w, r, http.StatusOK, res)
 }
 
 func (s *Server) handleGetCategoryBudgets(w http.ResponseWriter, r *http.Request) {
@@ -1041,7 +991,7 @@ func (s *Server) handleGetCategoryBudgets(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleSetCategoryBudget(w http.ResponseWriter, r *http.Request) {
-	claims, ok := s.requireFamilyOwnerOrMember(w, r)
+	claims, ok := s.requireProfileUser(w, r)
 	if !ok {
 		return
 	}
@@ -1085,7 +1035,7 @@ func (s *Server) handleSetCategoryBudget(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleSetCardPdfPassword(w http.ResponseWriter, r *http.Request) {
-	claims, ok := s.requireFamilyOwnerOrMember(w, r)
+	claims, ok := s.requireProfileUser(w, r)
 	if !ok {
 		return
 	}
@@ -1114,7 +1064,7 @@ func (s *Server) handleSetCardPdfPassword(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleExportUserData(w http.ResponseWriter, r *http.Request) {
-	claims, ok := s.requireFamilyOwnerOrMember(w, r)
+	claims, ok := s.requireProfileUser(w, r)
 	if !ok {
 		return
 	}
@@ -1135,7 +1085,7 @@ func (s *Server) handleExportUserData(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRequestCryptoShredding(w http.ResponseWriter, r *http.Request) {
-	claims, ok := s.requireFamilyOwnerOrMember(w, r)
+	claims, ok := s.requireProfileUser(w, r)
 	if !ok {
 		return
 	}

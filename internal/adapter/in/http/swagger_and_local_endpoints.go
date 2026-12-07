@@ -209,7 +209,7 @@ func (s *Server) handleGenerateDevToken(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	if req.TenantName == "" {
-		req.TenantName = "Familia Dantas"
+		req.TenantName = "Titular Dantas"
 	}
 
 	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
@@ -238,10 +238,13 @@ func (s *Server) handleAdminCreateTenantLocal(w http.ResponseWriter, r *http.Req
 		return
 	}
 	var req struct {
-		TenantID   string `json:"tenant_id"`
-		TenantName string `json:"tenant_name"`
-		OwnerEmail string `json:"owner_email"`
-		Plan       string `json:"plan"`
+		TenantID    string `json:"tenant_id"`
+		OwnerUserID string `json:"owner_user_id"`
+		DisplayName string `json:"display_name"`
+		TenantName  string `json:"tenant_name"`
+		HolderType  string `json:"holder_type"`
+		OwnerEmail  string `json:"owner_email"`
+		Plan        string `json:"plan"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&req); err != nil {
 		writeJSONWithETagAndCompression(w, r, http.StatusBadRequest, map[string]string{"error": "invalid tenant onboarding JSON payload"})
@@ -250,16 +253,33 @@ func (s *Server) handleAdminCreateTenantLocal(w http.ResponseWriter, r *http.Req
 	if req.TenantID == "" {
 		req.TenantID = "11111111-1111-1111-1111-111111111111"
 	}
-	if req.TenantName == "" {
-		req.TenantName = "Familia Dantas"
+	if req.OwnerUserID == "" {
+		req.OwnerUserID = "11111111-1111-1111-1111-111111111112"
+	}
+	displayName := strings.TrimSpace(req.DisplayName)
+	if displayName == "" {
+		displayName = strings.TrimSpace(req.TenantName)
+	}
+	if displayName == "" {
+		displayName = "Titular Dantas"
+	}
+	holderType := strings.ToUpper(strings.TrimSpace(req.HolderType))
+	if holderType == "" {
+		holderType = "PF"
+	}
+	if holderType != "PF" && holderType != "PJ" {
+		writeJSONWithETagAndCompression(w, r, http.StatusBadRequest, map[string]string{"error": "holder_type must be PF or PJ"})
+		return
 	}
 	if req.Plan == "" {
-		req.Plan = "FAMILY_PLUS"
+		req.Plan = "INDIVIDUAL_PRO"
 	}
 	if s.eastWestClient != nil {
-		if ledgerRes, err := s.eastWestClient.CreateTenant(r.Context(), req.TenantID, req.TenantName, req.OwnerEmail, req.Plan); err == nil && ledgerRes != nil && ledgerRes["status"] != "MOCK_SUCCESS" {
+		if ledgerRes, err := s.eastWestClient.CreateTenant(r.Context(), req.TenantID, displayName, req.OwnerEmail, holderType, req.Plan); err == nil && ledgerRes != nil && ledgerRes["status"] != "MOCK_SUCCESS" {
 			ledgerRes["tenant_id"] = req.TenantID
-			ledgerRes["tenant_name"] = req.TenantName
+			ledgerRes["owner_user_id"] = req.OwnerUserID
+			ledgerRes["holder_type"] = holderType
+			ledgerRes["display_name"] = displayName
 			ledgerRes["owner_email"] = req.OwnerEmail
 			ledgerRes["rls_policy"] = "ENABLED_FAIL_CLOSED"
 			writeJSONWithETagAndCompression(w, r, http.StatusCreated, ledgerRes)
@@ -268,7 +288,9 @@ func (s *Server) handleAdminCreateTenantLocal(w http.ResponseWriter, r *http.Req
 	}
 	writeJSONWithETagAndCompression(w, r, http.StatusCreated, map[string]any{
 		"tenant_id":           req.TenantID,
-		"tenant_name":         req.TenantName,
+		"owner_user_id":       req.OwnerUserID,
+		"holder_type":         holderType,
+		"display_name":        displayName,
 		"owner_email":         req.OwnerEmail,
 		"plan":                req.Plan,
 		"subscription_status": "ACTIVE",
@@ -779,7 +801,7 @@ func (s *Server) handleDashboardSummaryWithLocalTransactions(w http.ResponseWrit
 	}
 	scope := strings.TrimSpace(r.URL.Query().Get("scope"))
 	if scope == "" {
-		scope = "FAMILY"
+		scope = "OWNER"
 	}
 	horizon := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("horizon")))
 	if horizon == "" {
