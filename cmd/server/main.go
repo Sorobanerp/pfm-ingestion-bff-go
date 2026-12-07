@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 	"github.com/dantas-pfm/pfm-ingestion-bff-go/internal/application/service"
 	"github.com/dantas-pfm/pfm-ingestion-bff-go/internal/observability"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 )
 
@@ -117,9 +119,13 @@ func run(ctx context.Context, getenv func(string) string) error {
 	}
 
 	// Establish East-West gRPC client connection readiness (ADR-003)
+	grpcCredsOpt := grpc.WithTransportCredentials(insecure.NewCredentials())
+	if !isLocal && !strings.EqualFold(eastWestScheme, "http") {
+		grpcCredsOpt = grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12}))
+	}
 	grpcConn, err := grpc.NewClient(
 		coreLedgerGrpcTarget,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpcCredsOpt,
 	)
 	if err != nil {
 		logger.WarnContext(ctx, "failed to initialize gRPC client channel", "target", coreLedgerGrpcTarget, "err", err)
@@ -158,6 +164,7 @@ func run(ctx context.Context, getenv func(string) string) error {
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,
 		IdleTimeout:       60 * time.Second,
+		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS12},
 	}
 
 	errCh := make(chan error, 1)

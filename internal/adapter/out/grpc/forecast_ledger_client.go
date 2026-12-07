@@ -3,11 +3,13 @@ package grpcout
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +18,40 @@ import (
 	"github.com/shopspring/decimal"
 	"github.com/sony/gobreaker"
 )
+
+type authTokenContextKey struct{}
+
+// WithBearerToken attaches a verified bearer token (or full "Bearer <token>" header value)
+// to ctx so East-West outbound calls forward it to Core Ledger and Forecast Engine.
+func WithBearerToken(ctx context.Context, token string) context.Context {
+	trimmed := strings.TrimSpace(token)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, authTokenContextKey{}, trimmed)
+}
+
+// BearerTokenFromContext extracts the outbound bearer token from ctx, if present.
+func BearerTokenFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(authTokenContextKey{}).(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+func formatBearerHeader(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if strings.HasPrefix(strings.ToLower(raw), "bearer ") {
+		return raw
+	}
+	return "Bearer " + raw
+}
 
 const (
 	DefaultGrpcClientTimeout    = 3 * time.Second
@@ -53,6 +89,7 @@ type ContractSimulateRequest struct {
 type EastWestGrpcBridgeClient struct {
 	coreLedgerURL     string
 	forecastEngineURL string
+	serviceToken      string
 	httpClient        *http.Client
 	cb                *gobreaker.CircuitBreaker
 	mu                sync.Mutex
@@ -71,20 +108,45 @@ func NewEastWestGrpcBridgeClient(coreLedgerURL, forecastEngineURL string) *EastW
 			return counts.ConsecutiveFailures >= 3
 		},
 	})
+	svcTok := strings.TrimSpace(os.Getenv("EAST_WEST_SERVICE_TOKEN"))
+	if svcTok == "" {
+		svcTok = strings.TrimSpace(os.Getenv("INTERNAL_SERVICE_TOKEN"))
+	}
 	return &EastWestGrpcBridgeClient{
 		coreLedgerURL:     strings.TrimRight(coreLedgerURL, "/"),
 		forecastEngineURL: strings.TrimRight(forecastEngineURL, "/"),
+		serviceToken:      svcTok,
 		httpClient: &http.Client{
 			Timeout: DefaultGrpcClientTimeout,
 			Transport: &http.Transport{
 				MaxIdleConns:        16,
 				MaxIdleConnsPerHost: 4,
 				IdleConnTimeout:     30 * time.Second,
+				TLSClientConfig: &tls.Config{
+					MinVersion: tls.VersionTLS12,
+				},
 			},
 		},
 		cb:    cb,
 		state: "CLOSED",
 	}
+}
+
+// WithServiceToken configures a signed fallback service bearer token for East-West calls
+// when no inbound user JWT is attached to the request context.
+func (c *EastWestGrpcBridgeClient) WithServiceToken(token string) *EastWestGrpcBridgeClient {
+	c.serviceToken = strings.TrimSpace(token)
+	return c
+}
+
+func (c *EastWestGrpcBridgeClient) resolveOutboundAuthHeader(ctx context.Context) string {
+	if tok := BearerTokenFromContext(ctx); tok != "" {
+		return formatBearerHeader(tok)
+	}
+	if c.serviceToken != "" {
+		return formatBearerHeader(c.serviceToken)
+	}
+	return ""
 }
 
 // CircuitState returns the current gobreaker circuit breaker state.
@@ -191,6 +253,9 @@ func (c *EastWestGrpcBridgeClient) SimulateContract(
 			httpReq.Header.Set("Content-Type", "application/json")
 			if req.TenantID != "" {
 				httpReq.Header.Set("X-Tenant-ID", req.TenantID)
+			}
+			if authHdr := c.resolveOutboundAuthHeader(ctx); authHdr != "" {
+				httpReq.Header.Set("Authorization", authHdr)
 			}
 			if tp := observability.TraceparentFromContext(ctx); tp != "" {
 				httpReq.Header.Set("traceparent", tp)
@@ -306,6 +371,9 @@ func (c *EastWestGrpcBridgeClient) callCoreLedgerRequest(
 			}
 			if tenantID != "" {
 				httpReq.Header.Set("X-Tenant-ID", tenantID)
+			}
+			if authHdr := c.resolveOutboundAuthHeader(ctx); authHdr != "" {
+				httpReq.Header.Set("Authorization", authHdr)
 			}
 			if tp := observability.TraceparentFromContext(ctx); tp != "" {
 				httpReq.Header.Set("traceparent", tp)

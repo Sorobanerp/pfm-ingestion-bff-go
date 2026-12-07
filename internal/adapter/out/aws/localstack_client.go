@@ -7,6 +7,7 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -85,6 +86,9 @@ func NewResilientLocalStackAdapter(endpoint string, policy ResiliencePolicy) *Re
 		policy:   policy,
 		httpClient: &http.Client{
 			Timeout: policy.Timeout,
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+			},
 		},
 		state: StateClosed,
 	}

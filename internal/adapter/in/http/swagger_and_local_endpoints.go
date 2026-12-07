@@ -2,6 +2,7 @@ package http
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -610,7 +611,15 @@ func (s *Server) handleCreateTransaction(w http.ResponseWriter, r *http.Request)
 		if err == nil {
 			httpReq.Header.Set("Content-Type", "application/json")
 			httpReq.Header.Set("X-Tenant-ID", tenantID)
-			client := &http.Client{Timeout: 2 * time.Second}
+			if authHdr := strings.TrimSpace(r.Header.Get("Authorization")); authHdr != "" {
+				httpReq.Header.Set("Authorization", authHdr)
+			}
+			client := &http.Client{
+				Timeout: 2 * time.Second,
+				Transport: &http.Transport{
+					TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+				},
+			}
 			if resp, doErr := client.Do(httpReq); doErr == nil && resp != nil { // #nosec G704 -- internal east-west Core Ledger endpoint
 				_ = resp.Body.Close()
 			}
