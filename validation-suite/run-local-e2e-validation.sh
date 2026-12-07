@@ -363,20 +363,20 @@ CODE=$(curl -s -o "$TMP_DIR/j6_sad2.json" -w "%{http_code}" -X POST "$BASE_URL/a
 assert_http "JORNADA 6" "HTTP Simular Contrato com Prazo Zero (0 meses)" "SAD" "400" "$CODE"
 
 # ==============================================================================
-# JORNADA 7 — GOVERNANCA FAMILIAR, TETO DE GASTOS & CRYPTO-SHREDDING LGPD
+# JORNADA 7 — PERFIL SINGLE-OWNER (PF / PJ), TETO DE GASTOS & CRYPTO-SHREDDING LGPD
 # ==============================================================================
 echo ""
-echo ">>> JORNADA 7: Governanca Familiar, Teto de Gastos & Crypto-Shredding LGPD"
+echo ">>> JORNADA 7: Perfil Single-Owner (PF / PJ), Teto de Gastos & Crypto-Shredding LGPD"
 
 CODE=$(curl -s -o "$TMP_DIR/j7_budget.json" -w "%{http_code}" -X POST "$BASE_URL/api/v1/profile/budgets" \
   -H "Authorization: Bearer $TOKEN_A" -H "X-Tenant-ID: $TENANT_A" -H "Content-Type: application/json" \
   -d '{"category_id":"alimentacao-fora","category_name":"Alimentacao Fora","monthly_cap":"1500.00","threshold_percentage":80}')
 assert_http "JORNADA 7" "Configurar Teto Mensal R$ 1.500,00 (Alerta 80%)" "HAPPY" "200" "$CODE"
 
-CODE=$(curl -s -o "$TMP_DIR/j7_invite.json" -w "%{http_code}" -X POST "$BASE_URL/api/v1/profile/members" \
+CODE=$(curl -s -o "$TMP_DIR/j7_profile.json" -w "%{http_code}" -X PUT "$BASE_URL/api/v1/profile" \
   -H "Authorization: Bearer $TOKEN_A" -H "X-Tenant-ID: $TENANT_A" -H "Content-Type: application/json" \
-  -d '{"email":"conjuge@pfmpulse.com.br","full_name":"Conjuge Dantas","role":"MEMBER","spending_allowance":"1200.00"}')
-assert_http "JORNADA 7" "Convidar Membro Familiar (MEMBER / VIEWER)" "HAPPY" "201" "$CODE"
+  -d '{"display_name":"Titular Dantas","holder_type":"PF"}')
+assert_http "JORNADA 7" "Atualizar Perfil Single-Owner PF/PJ" "HAPPY" "200" "$CODE"
 
 CODE=$(curl -s -o "$TMP_DIR/j7_export.json" -w "%{http_code}" -X POST "$BASE_URL/api/v1/profile/export" \
   -H "Authorization: Bearer $TOKEN_A" -H "X-Tenant-ID: $TENANT_A" -H "Content-Type: application/json" \
@@ -408,7 +408,7 @@ assert_http "JORNADA 8" "PLATFORM_ADMIN Tenta Ler Transacoes Privadas" "SAD" "40
 
 CODE=$(curl -s -o "$TMP_DIR/j8_sad2.json" -w "%{http_code}" "$BASE_URL/api/v1/profile" \
   -H "Authorization: Bearer $TOKEN_ADMIN" -H "X-Tenant-ID: $TENANT_A")
-assert_http "JORNADA 8" "PLATFORM_ADMIN Tenta Ler Perfil Familiar Privado" "SAD" "403" "$CODE" "Zero-Trust LGPD" "$TMP_DIR/j8_sad2.json"
+assert_http "JORNADA 8" "PLATFORM_ADMIN Tenta Ler Perfil Privado do Titular" "SAD" "403" "$CODE" "Zero-Trust LGPD" "$TMP_DIR/j8_sad2.json"
 
 echo ""
 echo "=============================================================================="

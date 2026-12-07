@@ -211,10 +211,10 @@ func (s *Server) requireProfileUser(w http.ResponseWriter, r *http.Request) (*Au
 		return nil, false
 	}
 
-	// Zero-Trust LGPD: Platform admin cannot read or write user personal/family data
+	// Zero-Trust LGPD: Platform admin cannot read or write private user profile data
 	if claims.Role == "PLATFORM_ADMIN" {
 		writeJSONWithETagAndCompression(w, r, http.StatusForbidden, map[string]string{
-			"error": "forbidden: platform administrators cannot access private user profile or family data (Zero-Trust LGPD)",
+			"error": "forbidden: platform administrators cannot access private user profile data (Zero-Trust LGPD)",
 		})
 		return nil, false
 	}
@@ -251,22 +251,6 @@ func (s *Server) requireProfileUser(w http.ResponseWriter, r *http.Request) (*Au
 		w.Header().Set("Retry-After", "60")
 		writeJSONWithETagAndCompression(w, r, http.StatusTooManyRequests, map[string]string{
 			"error": "tenant rate limit exceeded (ADR-008)",
-		})
-		return nil, false
-	}
-
-	return claims, true
-}
-
-func (s *Server) requireFamilyOwnerOrMember(w http.ResponseWriter, r *http.Request) (*AuthClaims, bool) {
-	claims, ok := s.requireProfileUser(w, r)
-	if !ok {
-		return nil, false
-	}
-
-	if claims.Role == "VIEWER" {
-		writeJSONWithETagAndCompression(w, r, http.StatusForbidden, map[string]string{
-			"error": "forbidden: VIEWER role cannot modify profile or family settings",
 		})
 		return nil, false
 	}

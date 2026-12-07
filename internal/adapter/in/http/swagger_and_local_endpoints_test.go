@@ -77,7 +77,7 @@ func TestLocalCrudInboxNfceAndStatementValidation(t *testing.T) {
 	tenantB := "22222222-2222-2222-2222-222222222222"
 
 	// 1. Admin Create Tenant local
-	reqTenant := httptest.NewRequest(http.MethodPost, "/api/v1/admin/tenants", bytes.NewBufferString(`{"tenant_id":"`+tenantA+`","tenant_name":"Familia Dantas","owner_email":"d@pfm.br","plan":"FAMILY_PLUS"}`))
+	reqTenant := httptest.NewRequest(http.MethodPost, "/api/v1/admin/tenants", bytes.NewBufferString(`{"tenant_id":"`+tenantA+`","display_name":"Titular Dantas","holder_type":"PF","owner_email":"d@pfm.br","plan":"BUSINESS_PJ"}`))
 	reqTenant.Header.Set("Authorization", "Bearer dev-admin-token")
 	recTenant := httptest.NewRecorder()
 	handler.ServeHTTP(recTenant, reqTenant)
@@ -373,7 +373,7 @@ func TestLocalCrudInboxNfceAndStatementValidation(t *testing.T) {
 
 	mockLedger := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"tenantId":"` + tenantA + `","plan":"FAMILY_PLUS","status":"ACTIVE"}`))
+		_, _ = w.Write([]byte(`{"tenantId":"` + tenantA + `","plan":"BUSINESS_PJ","status":"ACTIVE"}`))
 	}))
 	defer mockLedger.Close()
 	t.Setenv("CORE_LEDGER_HTTP_URL", mockLedger.URL)
@@ -391,8 +391,15 @@ func TestLocalCrudInboxNfceAndStatementValidation(t *testing.T) {
 	srvWithLedger.Handler().ServeHTTP(recTxCore, reqTxCore)
 	assert.Equal(t, http.StatusCreated, recTxCore.Code)
 
-	_, errCreate := grpcout.NewEastWestGrpcBridgeClient(mockLedger.URL, "").CreateTenant(t.Context(), tenantA, "Fam", "a@b.com", "FREE")
+	_, errCreate := grpcout.NewEastWestGrpcBridgeClient(mockLedger.URL, "").CreateTenant(t.Context(), tenantA, "Titular", "a@b.com", "PF", "FREE")
 	assert.NoError(t, errCreate)
+
+	// Invalid holder_type on tenant onboarding -> 400 Bad Request
+	reqBadHolder := httptest.NewRequest(http.MethodPost, "/api/v1/admin/tenants", bytes.NewBufferString(`{"tenant_id":"`+tenantA+`","display_name":"Titular","holder_type":"FAMILY","plan":"FREE"}`))
+	reqBadHolder.Header.Set("Authorization", "Bearer dev-admin-token")
+	recBadHolder := httptest.NewRecorder()
+	handler.ServeHTTP(recBadHolder, reqBadHolder)
+	assert.Equal(t, http.StatusBadRequest, recBadHolder.Code)
 
 	// 11. Cover multipart PDF extraction, invalid JSONs on nfce/contract, and PUT transaction
 	var mpPdf bytes.Buffer
@@ -466,14 +473,14 @@ func TestLocalCrudInboxNfceAndStatementValidation(t *testing.T) {
 		_, _ = w.Write([]byte(`{"message":"unprocessable entity"}`))
 	}))
 	defer errServer.Close()
-	_, err422 := grpcout.NewEastWestGrpcBridgeClient(errServer.URL, "").CreateTenant(t.Context(), tenantA, "Fam", "a@b.com", "FREE")
+	_, err422 := grpcout.NewEastWestGrpcBridgeClient(errServer.URL, "").CreateTenant(t.Context(), tenantA, "Titular", "a@b.com", "", "FREE")
 	assert.Error(t, err422)
 
 	errServerPlain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 	}))
 	defer errServerPlain.Close()
-	_, err404 := grpcout.NewEastWestGrpcBridgeClient(errServerPlain.URL, "").CreateTenant(t.Context(), tenantA, "Fam", "a@b.com", "FREE")
+	_, err404 := grpcout.NewEastWestGrpcBridgeClient(errServerPlain.URL, "").CreateTenant(t.Context(), tenantA, "Titular", "a@b.com", "PJ", "FREE")
 	assert.Error(t, err404)
 
 	simServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -552,12 +559,12 @@ func TestLocalCrudInboxNfceAndStatementValidation(t *testing.T) {
 	srvErr2.Handler().ServeHTTP(recBudgetErr, reqBudgetErr)
 	assert.Equal(t, http.StatusUnprocessableEntity, recBudgetErr.Code)
 
-	reqInviteErr := httptest.NewRequest(http.MethodPost, "/api/v1/profile/members", bytes.NewBufferString(`{"email":"a@b.com","role":"MEMBER"}`))
-	reqInviteErr.Header.Set("Authorization", "Bearer dev-token-tenant-a")
-	reqInviteErr.Header.Set("X-Tenant-ID", tenantA)
-	recInviteErr := httptest.NewRecorder()
-	srvErr2.Handler().ServeHTTP(recInviteErr, reqInviteErr)
-	assert.Equal(t, http.StatusUnprocessableEntity, recInviteErr.Code)
+	reqProfileErr := httptest.NewRequest(http.MethodPut, "/api/v1/profile", bytes.NewBufferString(`{"display_name":"Titular Teste","holder_type":"PF"}`))
+	reqProfileErr.Header.Set("Authorization", "Bearer dev-token-tenant-a")
+	reqProfileErr.Header.Set("X-Tenant-ID", tenantA)
+	recProfileErr := httptest.NewRecorder()
+	srvErr2.Handler().ServeHTTP(recProfileErr, reqProfileErr)
+	assert.Equal(t, http.StatusUnprocessableEntity, recProfileErr.Code)
 
 	reqGetMissingTx := httptest.NewRequest(http.MethodGet, "/api/v1/transactions/missing-id", nil)
 	reqGetMissingTx.Header.Set("Authorization", "Bearer dev-token-tenant-a")

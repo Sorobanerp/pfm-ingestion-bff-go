@@ -406,7 +406,7 @@ Content-Type: application/json
 }
 
 # ==============================================================================
-# JORNADA 7 — GOVERNANCA FAMILIAR, TETO DE GASTOS & CRYPTO-SHREDDING LGPD
+# JORNADA 7 — PERFIL SINGLE-OWNER (PF / PJ), TETO DE GASTOS & CRYPTO-SHREDDING LGPD
 # ==============================================================================
 
 ### [J7-HAPPY-1] Configurar Teto Mensal (R$ 1.500,00 para Alimentacao Fora, Alerta 80%)
@@ -422,17 +422,15 @@ Content-Type: application/json
   "threshold_percentage": 80
 }
 
-### [J7-HAPPY-2] Convidar Membro Familiar (MEMBER com Alerta de Teto R$ 1.200,00)
-POST {{baseUrl}}/api/v1/profile/members
+### [J7-HAPPY-2] Atualizar Perfil do Titular Unico (PF / PJ)
+PUT {{baseUrl}}/api/v1/profile
 Authorization: Bearer {{authTenantA.response.body.access_token}}
 X-Tenant-ID: {{tenantA}}
 Content-Type: application/json
 
 {
-  "email": "conjuge@pfmpulse.com.br",
-  "full_name": "Conjuge Dantas",
-  "role": "MEMBER",
-  "spending_allowance": "1200.00"
+  "display_name": "Titular Dantas",
+  "holder_type": "PF"
 }
 
 ### [J7-HAPPY-3] Solicitar Exportacao de Portabilidade LGPD (Art. 18 V) -> Esperado: 202 Accepted
@@ -458,7 +456,7 @@ GET {{baseUrl}}/api/v1/transactions
 Authorization: Bearer {{authPlatformAdmin.response.body.access_token}}
 X-Tenant-ID: {{tenantA}}
 
-### [J8-SAD-2] PLATFORM_ADMIN Tenta Ler Perfil Familiar Privado -> Esperado: 403 Forbidden (Zero-Trust LGPD)
+### [J8-SAD-2] PLATFORM_ADMIN Tenta Ler Perfil Privado do Titular -> Esperado: 403 Forbidden (Zero-Trust LGPD)
 GET {{baseUrl}}/api/v1/profile
 Authorization: Bearer {{authPlatformAdmin.response.body.access_token}}
 X-Tenant-ID: {{tenantA}}
