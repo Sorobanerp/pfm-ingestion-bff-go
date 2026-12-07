@@ -37,6 +37,9 @@ func isLocalDevEnvironment() bool {
 
 func resolveJWTVerificationKey(token *jwt.Token) (any, error) {
 	alg := token.Method.Alg()
+	if strings.EqualFold(alg, "none") || alg == "" {
+		return nil, fmt.Errorf("%w: unsigned alg %q rejected", errInvalidJWT, alg)
+	}
 	switch alg {
 	case jwt.SigningMethodRS256.Alg():
 		pemBytes := []byte(strings.TrimSpace(os.Getenv("JWT_PUBLIC_KEY_PEM")))
@@ -76,8 +79,8 @@ func resolveJWTVerificationKey(token *jwt.Token) (any, error) {
 }
 
 // verifySignedJWT strictly validates the JWT cryptographic signature (RS256, ES256, or HS256),
-// expiration (exp), and issuer (iss when JWT_ISSUER is configured). Unsigned or tampered tokens
-// are unconditionally rejected.
+// expiration (exp), issuer (iss when JWT_ISSUER is configured), and audience (aud when JWT_AUDIENCE
+// is configured). Unsigned or tampered tokens are unconditionally rejected.
 func verifySignedJWT(tokenStr string) (*AuthClaims, error) {
 	opts := []jwt.ParserOption{
 		jwt.WithValidMethods([]string{"RS256", "ES256", "HS256"}),
@@ -86,6 +89,9 @@ func verifySignedJWT(tokenStr string) (*AuthClaims, error) {
 	}
 	if expectedIss := strings.TrimSpace(os.Getenv("JWT_ISSUER")); expectedIss != "" {
 		opts = append(opts, jwt.WithIssuer(expectedIss))
+	}
+	if expectedAud := strings.TrimSpace(os.Getenv("JWT_AUDIENCE")); expectedAud != "" {
+		opts = append(opts, jwt.WithAudience(expectedAud))
 	}
 
 	parsed := &AuthClaims{}

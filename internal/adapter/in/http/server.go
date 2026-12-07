@@ -631,6 +631,9 @@ func (s *Server) withMiddlewares(next http.Handler) http.Handler {
 		if tid := strings.TrimSpace(r.Header.Get("X-Tenant-ID")); tid != "" {
 			spanCtx = observability.WithTenant(spanCtx, tid)
 		}
+		if authHdr := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(strings.ToLower(authHdr), "bearer ") {
+			spanCtx = grpcout.WithBearerToken(spanCtx, authHdr)
+		}
 
 		crw := &statusCaptureResponseWriter{ResponseWriter: w, statusCode: http.StatusOK}
 		next.ServeHTTP(crw, r.WithContext(spanCtx))

@@ -100,3 +100,24 @@ func TestLoadDotEnvLocalAndLocalRun(t *testing.T) {
 	cancel()
 	assert.NoError(t, <-errCh)
 }
+
+func TestRun_ProdTLSEastWestScheme(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	getenv := func(key string) string {
+		switch key {
+		case "APP_ENV":
+			return "prod"
+		case "EAST_WEST_SCHEME":
+			return "https"
+		case "PORT", "SERVER_PORT":
+			return "0"
+		default:
+			return ""
+		}
+	}
+	errCh := make(chan error, 1)
+	go func() { errCh <- run(ctx, getenv) }()
+	time.Sleep(80 * time.Millisecond)
+	cancel()
+	assert.NoError(t, <-errCh)
+}
