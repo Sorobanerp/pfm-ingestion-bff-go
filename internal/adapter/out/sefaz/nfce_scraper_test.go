@@ -2,8 +2,12 @@ package sefaz
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/shopspring/decimal"
@@ -72,6 +76,10 @@ func TestSefazNfceScraper_ExtractsItemsAndForwardsToCoreLedger(t *testing.T) {
 
 	spy := &spyLedgerForwarder{}
 	scraper := NewSefazNfceScraper(spy)
+	u, _ := url.Parse(sefazServer.URL)
+	scraper.allowedHosts[u.Hostname()] = struct{}{}
+	scraper.allowHTTPForTest = true
+	scraper.allowLoopbackForTest = true
 
 	receipt, ledgerResp, err := scraper.ScrapeAndForward(
 		context.Background(),
@@ -117,6 +125,10 @@ func TestSefazNfceScraper_CircuitBreakerOpensAfterConsecutiveFailures(t *testing
 	defer failingSefaz.Close()
 
 	scraper := NewSefazNfceScraper(nil)
+	u, _ := url.Parse(failingSefaz.URL)
+	scraper.allowedHosts[u.Hostname()] = struct{}{}
+	scraper.allowHTTPForTest = true
+	scraper.allowLoopbackForTest = true
 	scraper.maxRetries = 1
 	scraper.failureThreshold = 2
 
@@ -186,17 +198,18 @@ func TestSefazNfceScraper_GovBrAndValidation(t *testing.T) {
 		t.Fatalf("expected ErrInvalidNfceURL, got %v", err)
 	}
 
-	// .gov.br offline emulation without forwarder
+	// sefaz-mock:// offline emulation strictly in local/test mode
+	scraperWithoutForwarder.allowMockForTest = true
 	rcpt, ledgerResp, err := scraperWithoutForwarder.ScrapeAndForward(
 		ctx,
 		"t1",
-		"https://www.sefaz.rs.gov.br/NFCE/NFCE-COM.aspx?p=432611",
+		"sefaz-mock://rs/nfce?p=432611",
 		"card-1",
 		"CREDIT_CARD",
 		"sha256-idemp-gov-000000000001",
 	)
 	if err != nil {
-		t.Fatalf("unexpected error on gov.br emulation: %v", err)
+		t.Fatalf("unexpected error on sefaz-mock emulation: %v", err)
 	}
 	if rcpt == nil || ledgerResp == nil {
 		t.Fatalf("expected non-nil receipt and ledgerResp")
@@ -205,16 +218,64 @@ func TestSefazNfceScraper_GovBrAndValidation(t *testing.T) {
 	// With forwarder returning error
 	failingSpy := &failingLedgerForwarder{}
 	scraperWithFail := NewSefazNfceScraper(failingSpy)
+	scraperWithFail.allowMockForTest = true
 	_, _, err = scraperWithFail.ScrapeAndForward(
 		ctx,
 		"t1",
-		"https://www.sefaz.rs.gov.br/NFCE/NFCE-COM.aspx?p=432611",
+		"sefaz-mock://rs/nfce?p=432611",
 		"card-1",
 		"CREDIT_CARD",
 		"sha256-idemp-gov-000000000002",
 	)
 	if err == nil {
 		t.Fatalf("expected error from forwarder")
+	}
+
+	// SSRF checks: http://, private IP, metadata IP, userinfo, non-allowlisted host, and response too large
+	strictScraper := NewSefazNfceScraper(nil)
+	for _, badURL := range []string{
+		"http://www.sefaz.rs.gov.br/nfce",
+		"https://169.254.169.254/latest/meta-data/",
+		"https://127.0.0.1/admin",
+		"https://user:pass@www.sefaz.rs.gov.br/nfce",
+		"https://evil.example.com/nfce",
+	} {
+		_, _, ssrfErr := strictScraper.ScrapeAndForward(ctx, "t1", badURL, "", "PIX", "")
+		if !errors.Is(ssrfErr, ErrSSRFBlocked) {
+			t.Fatalf("expected ErrSSRFBlocked for %q, got %v", badURL, ssrfErr)
+		}
+	}
+
+	// Oversized response body rejected
+	bigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(strings.Repeat("A", 2048)))
+	}))
+	defer bigSrv.Close()
+	bigScraper := NewSefazNfceScraper(nil)
+	bigU, _ := url.Parse(bigSrv.URL)
+	bigScraper.allowedHosts[bigU.Hostname()] = struct{}{}
+	bigScraper.allowHTTPForTest = true
+	bigScraper.allowLoopbackForTest = true
+	bigScraper.maxResponseBytes = 512
+	_, _, bigErr := bigScraper.ScrapeAndForward(ctx, "t1", bigSrv.URL, "", "PIX", "")
+	if !errors.Is(bigErr, ErrNfceResponseTooBig) {
+		t.Fatalf("expected ErrNfceResponseTooBig, got %v", bigErr)
+	}
+
+	// Redirect to disallowed host blocked
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://evil.example.com/steal", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+	redirScraper := NewSefazNfceScraper(nil)
+	redirU, _ := url.Parse(redirSrv.URL)
+	redirScraper.allowedHosts[redirU.Hostname()] = struct{}{}
+	redirScraper.allowHTTPForTest = true
+	redirScraper.allowLoopbackForTest = true
+	_, _, redirErr := redirScraper.ScrapeAndForward(ctx, "t1", redirSrv.URL, "", "PIX", "")
+	if !errors.Is(redirErr, ErrSSRFBlocked) {
+		t.Fatalf("expected ErrSSRFBlocked on redirect, got %v", redirErr)
 	}
 }
 
@@ -275,5 +336,24 @@ func TestParseNfceHTML_AlternativeRegexBranches(t *testing.T) {
 	}
 	if !rcpt.TotalAmount.Equal(decimal.RequireFromString("100.5000")) {
 		t.Fatalf("expected 100.5000, got %s", rcpt.TotalAmount)
+	}
+}
+
+func TestSSRFIPBlockingAndAllowedHostsEnv(t *testing.T) {
+	t.Setenv("SEFAZ_ALLOWED_HOSTS", "custom.sefaz.gov.br")
+	hosts := buildAllowedSefazHosts()
+	if _, ok := hosts["custom.sefaz.gov.br"]; !ok {
+		t.Fatal("expected custom host from SEFAZ_ALLOWED_HOSTS")
+	}
+	for _, blocked := range []string{"127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "::1", "fc00::1", "fe80::1", "0.0.0.0"} {
+		if !isBlockedSSRFIP(net.ParseIP(blocked)) {
+			t.Fatalf("expected IP %s to be blocked", blocked)
+		}
+	}
+	if !isBlockedSSRFIP(nil) {
+		t.Fatal("expected nil IP to be blocked")
+	}
+	if isBlockedSSRFIP(net.ParseIP("8.8.8.8")) {
+		t.Fatal("expected public IP 8.8.8.8 to be allowed")
 	}
 }

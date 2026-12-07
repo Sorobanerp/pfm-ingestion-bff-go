@@ -25,6 +25,7 @@ type StatementIngestionService struct {
 	secretVault    out.SecretVaultPort
 	objectStorage  out.ObjectStoragePort
 	eventPublisher out.EventPublisherPort
+	quotaGuard     out.SubscriptionQuotaPort
 	bucketName     string
 	kmsKeyAlias    string
 }
@@ -49,6 +50,12 @@ func NewStatementIngestionService(
 	}
 }
 
+// WithQuotaGuard attaches a subscription & monthly quota verifier enforced before persistence/publishing.
+func (s *StatementIngestionService) WithQuotaGuard(guard out.SubscriptionQuotaPort) *StatementIngestionService {
+	s.quotaGuard = guard
+	return s
+}
+
 func (s *StatementIngestionService) IngestStatement(
 	ctx context.Context,
 	cmd in.UploadStatementCommand,
@@ -64,6 +71,16 @@ func (s *StatementIngestionService) IngestStatement(
 
 	if cmd.TenantID == "" {
 		return nil, domain.ErrEmptyTenantID
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	// Enforce subscription status & monthly statement quota BEFORE parsing, persisting, or publishing events.
+	if s.quotaGuard != nil {
+		if err := s.quotaGuard.ReserveMonthlyStatementQuota(ctx, cmd.TenantID); err != nil {
+			return nil, err
+		}
 	}
 
 	span.SetAttributes(
@@ -106,9 +123,7 @@ func (s *StatementIngestionService) IngestStatement(
 	if len(encryptedCopy) > 0 && s.objectStorage != nil {
 		s3Key = fmt.Sprintf("tenants/%s/statements/%s/%s.pdf.enc", cmd.TenantID, stmt.ReferenceMonth, stmt.StatementID)
 		if err := s.objectStorage.PutEncryptedStatement(ctx, s.bucketName, s3Key, encryptedCopy); err != nil {
-			if strings.EqualFold(strings.TrimSpace(os.Getenv("APP_ENV")), "local") || strings.TrimSpace(os.Getenv("APP_ENV")) == "" {
-				return nil, fmt.Errorf("failed to store encrypted statement in object storage: %w", err)
-			}
+			return nil, fmt.Errorf("failed to store encrypted statement in object storage: %w", err)
 		}
 	}
 

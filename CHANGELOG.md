@@ -8,6 +8,19 @@ Todas as alterações notáveis neste repositório são documentadas neste arqui
 
 ---
 
+## [2.1.0] - 2026-12-07
+
+### Security
+- **Autenticação JWT/OIDC Fail-Closed (`internal/adapter/in/http/auth.go`, `server.go`, `swagger_and_local_endpoints.go`):** `isLocalDevEnvironment()` restrita exclusivamente a `APP_ENV=local|development` (vazio/desconhecido falha fechado); verificação criptográfica completa (`RS256`/`ES256`/`HS256`, `exp`, `nbf`, `iss`, `aud`), isolamento de headers locais e `/api/v1/auth/dev-token` com JWT HS256 assinado, e derivação exclusiva de `tenant_id`, `sub` e `role` das claims verificadas com correspondência exata contra `X-Tenant-ID`.
+- **Propagação East-West & TLS 1.2+ (`forecast_ledger_client.go`, `nfce_scraper.go`, `cmd/server/main.go`):** Obrigatoriedade de `https://` e TLS 1.2+ fora de `local|development`, propagação fail-closed de credencial Bearer/service-token e validação de consistência de `tenant_id` com o contexto autenticado.
+- **Rate Limiter & Caches em Memória Limitados (`rate_limiter.go`, `swagger_and_local_endpoints.go`):** Limite máximo de entradas, teto global por janela e despejo por TTL/capacidade no rate limiter e nos mapas em memória de NFC-e (`localNfceKeys`/`localEanHistory`).
+- **Upload PDF, Context Cancellation & Cota Mensal (`ram_statement_parser.go`, `statement_ingestion_service.go`, `server.go`):** Propagação de `ctx` para `pdfcpu`, semáforo de concorrência, validação de assinatura mágica `%PDF-`, falha fechada em erro de descriptografia com senha e reserva prévia de cota/assinatura via `SubscriptionQuotaPort`.
+- **Proteção SSRF NFC-e & Estorno por Cartão (`nfce_scraper.go`, `swagger_and_local_endpoints.go`):** Remoção de atalho `.gov.br` em produção, allowlist exata de hosts SEFAZ HTTPS, `DialContext` bloqueando IPs privados/loopback/link-local/CGNAT/metadata, validação de redirects e limite de corpo de 2 MB; débito/crédito estritamente no `CardID` correspondente com bloqueio de estorno duplicado (`409`) e estorno sobre `REFUND_CREDIT` (`422`).
+- **Logs LGPD (`server.go`, `otel_lgpd.go`, `logging.go`):** Remoção de `payload_preview` dos logs HTTP e ampliação do mascaramento de PII/dados financeiros (CPF, CNPJ, e-mail, JWT/Bearer, PAN/CVV, segredos e valores monetários).
+- **CI/CD Supply Chain (`.github/workflows/ci.yml`):** Pinning do workflow reutilizável por commit SHA de 40 caracteres.
+
+---
+
 ## [2.0.1] - 2026-12-06
 
 ### Security

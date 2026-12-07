@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	grpcout "github.com/dantas-pfm/pfm-ingestion-bff-go/internal/adapter/out/grpc"
 	"github.com/golang-jwt/jwt/v5"
 )
 
@@ -25,14 +26,24 @@ type AuthClaims struct {
 
 var (
 	errInvalidJWT       = errors.New("invalid or unverified JWT signature")
+	errMissingAuth      = errors.New("missing authentication credentials")
 	errMissingJWTConfig = errors.New("JWT verification key is not configured")
 )
 
 const localDevFallbackSigningKey = "pfm-local-dev-ephemeral-hs256-key-do-not-use-in-prod"
 
+// isLocalDevEnvironment returns true ONLY when APP_ENV is explicitly set to "local" or "development".
+// Empty or unrecognized APP_ENV values are treated as NON-local (fail-closed secure by default).
 func isLocalDevEnvironment() bool {
 	env := strings.ToLower(strings.TrimSpace(os.Getenv("APP_ENV")))
-	return env == "" || env == "local" || env == "development"
+	return env == "local" || env == "development"
+}
+
+func resolveLocalDevSigningKey() string {
+	if secret := strings.TrimSpace(os.Getenv("JWT_SECRET")); secret != "" {
+		return secret
+	}
+	return localDevFallbackSigningKey
 }
 
 func resolveJWTVerificationKey(token *jwt.Token) (any, error) {
@@ -79,13 +90,15 @@ func resolveJWTVerificationKey(token *jwt.Token) (any, error) {
 }
 
 // verifySignedJWT strictly validates the JWT cryptographic signature (RS256, ES256, or HS256),
-// expiration (exp), issuer (iss when JWT_ISSUER is configured), and audience (aud when JWT_AUDIENCE
-// is configured). Unsigned or tampered tokens are unconditionally rejected.
+// expiration (exp), not-before (nbf), issuer (iss when JWT_ISSUER is configured), and audience
+// (aud when JWT_AUDIENCE is configured). Unsigned, expired, not-yet-valid, or tampered tokens
+// are unconditionally rejected.
 func verifySignedJWT(tokenStr string) (*AuthClaims, error) {
+	const leeway = 30 * time.Second
 	opts := []jwt.ParserOption{
 		jwt.WithValidMethods([]string{"RS256", "ES256", "HS256"}),
 		jwt.WithExpirationRequired(),
-		jwt.WithLeeway(30 * time.Second),
+		jwt.WithLeeway(leeway),
 	}
 	if expectedIss := strings.TrimSpace(os.Getenv("JWT_ISSUER")); expectedIss != "" {
 		opts = append(opts, jwt.WithIssuer(expectedIss))
@@ -99,12 +112,19 @@ func verifySignedJWT(tokenStr string) (*AuthClaims, error) {
 	if err != nil || tok == nil || !tok.Valid {
 		return nil, fmt.Errorf("%w: %v", errInvalidJWT, err)
 	}
+	now := time.Now()
+	if parsed.NotBefore != nil && now.Add(leeway).Before(parsed.NotBefore.Time) {
+		return nil, fmt.Errorf("%w: token not yet valid (nbf)", errInvalidJWT)
+	}
 	if parsed.Subject == "" && parsed.RegisteredClaims.Subject != "" {
 		parsed.Subject = parsed.RegisteredClaims.Subject
 	}
 	if parsed.Role == "" && len(parsed.Roles) > 0 {
 		parsed.Role = parsed.Roles[0]
 	}
+	parsed.TenantID = strings.TrimSpace(parsed.TenantID)
+	parsed.Subject = strings.TrimSpace(parsed.Subject)
+	parsed.Role = strings.ToUpper(strings.TrimSpace(parsed.Role))
 	return parsed, nil
 }
 
@@ -119,13 +139,13 @@ func extractAuthClaims(r *http.Request) (*AuthClaims, error) {
 			return nil, errInvalidJWT
 		}
 		if strings.Count(token, ".") == 2 {
-			// Strict cryptographic JWT verification: tenant_id is sourced EXCLUSIVELY from verified JWT claims.
+			// Strict cryptographic JWT verification: tenant_id, sub, and role are sourced EXCLUSIVELY from verified JWT claims.
 			return verifySignedJWT(token)
 		}
 		if !isLocalDevEnvironment() {
 			return nil, errInvalidJWT
 		}
-		// Simple dev tokens are strictly restricted to local/development test environments.
+		// Simple opaque dev tokens are strictly restricted to explicit APP_ENV=local|development.
 		claims := &AuthClaims{}
 		switch strings.ToLower(token) {
 		case "dev-admin-token":
@@ -144,36 +164,41 @@ func extractAuthClaims(r *http.Request) (*AuthClaims, error) {
 			claims.TenantID = "11111111-1111-1111-1111-111111111111"
 			claims.Subject = "11111111-1111-1111-1111-111111111113"
 		default:
-			claims.Role = token
+			return nil, errInvalidJWT
 		}
 		return claims, nil
 	}
 
-	// No Authorization header: only permitted in local/development unit tests via explicit headers.
-	claims := &AuthClaims{}
-	if isLocalDevEnvironment() {
-		if role := strings.TrimSpace(r.Header.Get("X-User-Role")); role != "" {
-			claims.Role = role
-		}
-		if uid := strings.TrimSpace(r.Header.Get("X-User-Id")); uid != "" {
-			claims.Subject = uid
-		}
-		if tid := strings.TrimSpace(r.Header.Get("X-Tenant-ID")); tid != "" {
-			claims.TenantID = tid
-		}
+	// Fail closed outside explicit APP_ENV=local|development when Authorization header is absent.
+	if !isLocalDevEnvironment() {
+		return nil, errMissingAuth
+	}
+
+	// Explicit local/development mode only: allow dev identity headers when provided.
+	role := strings.ToUpper(strings.TrimSpace(r.Header.Get("X-User-Role")))
+	uid := strings.TrimSpace(r.Header.Get("X-User-Id"))
+	tid := strings.TrimSpace(r.Header.Get("X-Tenant-ID"))
+	if role == "" && uid == "" && tid == "" {
+		return nil, errMissingAuth
+	}
+	claims := &AuthClaims{
+		Role:     role,
+		Subject:  uid,
+		TenantID: tid,
+	}
+	if claims.Role == "" && claims.TenantID != "" {
+		claims.Role = "OWNER"
 	}
 	if claims.Subject == "" {
-		switch claims.TenantID {
-		case "22222222-2222-2222-2222-222222222222":
+		switch {
+		case claims.TenantID == "22222222-2222-2222-2222-222222222222":
 			claims.Subject = "22222222-2222-2222-2222-222222222222"
+		case strings.EqualFold(claims.Role, "PLATFORM_ADMIN"):
+			claims.Subject = "00000000-0000-0000-0000-000000000001"
+		case strings.EqualFold(claims.Role, "VIEWER"):
+			claims.Subject = "11111111-1111-1111-1111-111111111113"
 		default:
-			if strings.EqualFold(claims.Role, "PLATFORM_ADMIN") {
-				claims.Subject = "00000000-0000-0000-0000-000000000001"
-			} else if strings.EqualFold(claims.Role, "VIEWER") {
-				claims.Subject = "11111111-1111-1111-1111-111111111113"
-			} else {
-				claims.Subject = "11111111-1111-1111-1111-111111111112"
-			}
+			claims.Subject = "11111111-1111-1111-1111-111111111112"
 		}
 	}
 	return claims, nil
@@ -181,21 +206,11 @@ func extractAuthClaims(r *http.Request) (*AuthClaims, error) {
 
 func (s *Server) requirePlatformAdmin(w http.ResponseWriter, r *http.Request) (*AuthClaims, bool) {
 	claims, err := extractAuthClaims(r)
-	if err != nil {
+	if err != nil || claims == nil {
 		writeJSONWithETagAndCompression(w, r, http.StatusUnauthorized, map[string]string{
-			"error": "unauthorized: invalid or expired JWT signature",
+			"error": "unauthorized: valid authenticated principal required",
 		})
 		return nil, false
-	}
-	if claims.Role == "" && r.Header.Get("Authorization") == "" && r.Header.Get("X-User-Role") == "" {
-		if strings.EqualFold(strings.TrimSpace(os.Getenv("APP_ENV")), "local") && r.Header.Get("X-Tenant-ID") != "" {
-			claims.Role = "OWNER"
-		} else {
-			writeJSONWithETagAndCompression(w, r, http.StatusUnauthorized, map[string]string{
-				"error": "missing or invalid authorization header (Bearer token required)",
-			})
-			return nil, false
-		}
 	}
 
 	if claims.Role != "PLATFORM_ADMIN" {
@@ -210,9 +225,9 @@ func (s *Server) requirePlatformAdmin(w http.ResponseWriter, r *http.Request) (*
 
 func (s *Server) requireProfileUser(w http.ResponseWriter, r *http.Request) (*AuthClaims, bool) {
 	claims, err := extractAuthClaims(r)
-	if err != nil {
+	if err != nil || claims == nil {
 		writeJSONWithETagAndCompression(w, r, http.StatusUnauthorized, map[string]string{
-			"error": "unauthorized: invalid or expired JWT signature",
+			"error": "unauthorized: valid authenticated principal required",
 		})
 		return nil, false
 	}
@@ -225,15 +240,11 @@ func (s *Server) requireProfileUser(w http.ResponseWriter, r *http.Request) (*Au
 		return nil, false
 	}
 
-	if claims.Role == "" && r.Header.Get("Authorization") == "" && r.Header.Get("X-User-Role") == "" {
-		if strings.EqualFold(strings.TrimSpace(os.Getenv("APP_ENV")), "local") && r.Header.Get("X-Tenant-ID") != "" {
-			claims.Role = "OWNER"
-		} else {
-			writeJSONWithETagAndCompression(w, r, http.StatusUnauthorized, map[string]string{
-				"error": "missing or invalid authorization header (Bearer token required)",
-			})
-			return nil, false
-		}
+	if claims.Role == "" {
+		writeJSONWithETagAndCompression(w, r, http.StatusUnauthorized, map[string]string{
+			"error": "unauthorized: missing verified role claim",
+		})
+		return nil, false
 	}
 
 	headerTenantID := strings.TrimSpace(r.Header.Get("X-Tenant-ID"))
@@ -243,7 +254,7 @@ func (s *Server) requireProfileUser(w http.ResponseWriter, r *http.Request) (*Au
 		})
 		return nil, false
 	}
-	// Never allow X-Tenant-ID header to supply or override tenant_id when Authorization Bearer JWT is used
+
 	tenantID := strings.TrimSpace(claims.TenantID)
 	if tenantID == "" || !reUUID.MatchString(tenantID) {
 		writeJSONWithETagAndCompression(w, r, http.StatusUnauthorized, map[string]string{
@@ -261,5 +272,6 @@ func (s *Server) requireProfileUser(w http.ResponseWriter, r *http.Request) (*Au
 		return nil, false
 	}
 
+	*r = *r.WithContext(grpcout.WithAuthenticatedTenant(r.Context(), tenantID))
 	return claims, true
 }

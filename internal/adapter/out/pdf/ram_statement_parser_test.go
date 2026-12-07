@@ -18,7 +18,7 @@ func TestZeroPersistencePDFParser_ExactChecksumHiddenFeeRefundAndRAMWipe(t *test
 	// 3. Negative Refund (ESTORNO): -R$ 45.50
 	// 4. Hidden Bank Fee (TARIFA ITAU AVISA SMS): R$ 9.90
 	// Exact Declared Total: 250.00 + 400.00 - 45.50 + 9.90 = 614.40
-	rawStatement := `
+	rawStatement := `%PDF-1.4
 # FATURA CARTAO ITAU PERSONALITE
 REF: 2026-11
 VENCIMENTO: 2026-11-25
@@ -49,7 +49,7 @@ TOTAL_FATURA: R$ 614,40
 		tenantID,
 		domain.IssuerItau,
 		"4532",
-		"123456",
+		"",
 		payloadRAM,
 	)
 	if err != nil {
@@ -109,7 +109,7 @@ TOTAL_FATURA: R$ 614,40
 		tenantID,
 		domain.IssuerItau,
 		"4532",
-		"123456",
+		"",
 		reimportRAM,
 	)
 	if err != nil {
@@ -125,7 +125,7 @@ TOTAL_FATURA: R$ 614,40
 func TestZeroPersistencePDFParser_ChecksumMismatchStillWipesRAM(t *testing.T) {
 	t.Parallel()
 
-	corruptedStatement := `
+	corruptedStatement := `%PDF-1.4
 REF: 2026-11
 VENCIMENTO: 2026-11-25
 TOTAL_FATURA: R$ 500,00
@@ -168,14 +168,31 @@ func TestZeroPersistencePDFParser_EdgeCases(t *testing.T) {
 		t.Fatalf("expected ErrPayloadTooLarge, got %v", err)
 	}
 
-	// Password with dummy PDF prefix (exercises branch)
+	// Password with corrupted/unencrypted dummy PDF prefix fails closed on decrypt error
 	dummyPdf := []byte("%PDF-1.4 dummy encrypted content\nTOTAL_FATURA: R$ 0,00\n")
-	_, _ = parser.ParseStatementInRAM(ctx, "t1", domain.IssuerItau, "1234", "secretpass", dummyPdf)
+	_, err = parser.ParseStatementInRAM(ctx, "t1", domain.IssuerItau, "1234", "secretpass", dummyPdf)
+	if !errors.Is(err, pdf.ErrPDFDecryptionFailed) {
+		t.Fatalf("expected ErrPDFDecryptionFailed when decryption fails with password, got %v", err)
+	}
+
+	// Non-PDF payload rejected fail-closed
+	_, err = parser.ParseStatementInRAM(ctx, "t1", domain.IssuerItau, "1234", "", []byte("not-a-pdf\nTOTAL_FATURA: R$ 0,00\n"))
+	if !errors.Is(err, pdf.ErrInvalidPDFSignature) {
+		t.Fatalf("expected ErrInvalidPDFSignature, got %v", err)
+	}
+
+	// Canceled context rejected immediately
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = parser.ParseStatementInRAM(cancelCtx, "t1", domain.IssuerItau, "1234", "", []byte("%PDF-1.4\nTOTAL_FATURA: R$ 0,00\n"))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
 }
 
 func TestZeroPersistencePDFParser_AllTransactionKinds(t *testing.T) {
 	parser := pdf.NewZeroPersistencePDFParser()
-	raw := `
+	raw := `%PDF-1.4
 REF: 2026-11
 VENCIMENTO: 2026-11-25
 TOTAL_FATURA: R$ 100,00
@@ -205,7 +222,7 @@ TOTAL_FATURA: R$ 100,00
 
 func TestZeroPersistencePDFParser_ThousandSeparators(t *testing.T) {
 	parser := pdf.NewZeroPersistencePDFParser()
-	raw := `
+	raw := `%PDF-1.4
 REF: 2026-11
 VENCIMENTO: 2026-11-25
 TOTAL_FATURA: R$ 1.500,50
@@ -232,7 +249,7 @@ func TestZeroPersistencePDFParser_InvalidAmountAndMissingTotal(t *testing.T) {
 	ctx := context.Background()
 
 	// Missing declared total
-	noTotal := `
+	noTotal := `%PDF-1.4
 REF: 2026-11
 2026-11-01 | MERCADO | 50,00
 `
@@ -242,7 +259,7 @@ REF: 2026-11
 	}
 
 	// Invalid line amount
-	badAmount := `
+	badAmount := `%PDF-1.4
 TOTAL_FATURA: R$ 50,00
 2026-11-01 | MERCADO | NOT_A_NUMBER
 `
@@ -252,7 +269,7 @@ TOTAL_FATURA: R$ 50,00
 	}
 
 	// Invalid declared total
-	badDeclaredTotal := `
+	badDeclaredTotal := `%PDF-1.4
 TOTAL_FATURA: R$ NOT_A_NUMBER
 2026-11-01 | MERCADO | 50,00
 `

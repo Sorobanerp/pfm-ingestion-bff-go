@@ -88,6 +88,7 @@ func setupMockCoreLedger(t *testing.T) (*httptest.Server, *httpin.Server) {
 }
 
 func TestAdminEndpoints_RBACAndOperations(t *testing.T) {
+	t.Setenv("APP_ENV", "local")
 	mockLedger, srv := setupMockCoreLedger(t)
 	defer mockLedger.Close()
 	handler := srv.Handler()
@@ -144,6 +145,7 @@ func TestAdminEndpoints_RBACAndOperations(t *testing.T) {
 }
 
 func TestUserProfileEndpoints_ZeroTrustLGPDAndRBAC(t *testing.T) {
+	t.Setenv("APP_ENV", "local")
 	mockLedger, srv := setupMockCoreLedger(t)
 	defer mockLedger.Close()
 	handler := srv.Handler()
@@ -239,6 +241,7 @@ func TestUserProfileEndpoints_ZeroTrustLGPDAndRBAC(t *testing.T) {
 }
 
 func TestEastWestGrpcBridgeClient_CircuitBreakerState(t *testing.T) {
+	t.Setenv("APP_ENV", "local")
 	failServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
@@ -260,6 +263,7 @@ func TestEastWestGrpcBridgeClient_CircuitBreakerState(t *testing.T) {
 }
 
 func TestAdminAndProfileEndpoints_ErrorBranchesAndAuth(t *testing.T) {
+	t.Setenv("APP_ENV", "local")
 	failCore := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(`{"error":"bad"}`))

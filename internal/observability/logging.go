@@ -23,8 +23,9 @@ const TraceparentHeader = "traceparent"
 
 // sensitiveKeys are attribute keys whose values are ALWAYS redacted (substring, case-insensitive).
 var sensitiveKeys = []string{
-	"cpf", "password", "pdf_password", "token", "authorization",
-	"card_number", "secret", "api_key", "apikey",
+	"cpf", "cnpj", "email", "phone", "pix", "password", "pdf_password", "token", "authorization",
+	"card_number", "card_pan", "cvv", "secret", "api_key", "apikey", "mfa", "payload_preview",
+	"amount", "balance", "credit_limit", "available_limit", "account_number", "access_key",
 }
 
 // WithTraceparent stores a (validated or freshly generated) W3C traceparent in ctx.
@@ -94,6 +95,9 @@ func Middleware(next http.Handler, tenantFn func(*http.Request) string) http.Han
 
 func isSensitiveKey(key string) bool {
 	k := strings.ToLower(key)
+	if k == "pan" {
+		return true
+	}
 	for _, s := range sensitiveKeys {
 		if strings.Contains(k, s) {
 			return true

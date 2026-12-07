@@ -30,6 +30,7 @@ func (m *mockIngestUseCase) IngestStatement(_ context.Context, _ in.UploadStatem
 }
 
 func TestServer_DashboardAndContractRoutes(t *testing.T) {
+	t.Setenv("APP_ENV", "local")
 	eastWest := grpcout.NewEastWestGrpcBridgeClient("", "")
 	scraper := sefaz.NewSefazNfceScraper(nil)
 	limiter := httpin.NewTenantRateLimiter(100, time.Minute)
@@ -102,10 +103,11 @@ func TestServer_DashboardAndContractRoutes(t *testing.T) {
 }
 
 func TestServer_UploadStatementErrorHandling(t *testing.T) {
+	t.Setenv("APP_ENV", "local")
 	// 1. Checksum mismatch -> 409
 	useCaseChecksumErr := &mockIngestUseCase{err: domain.ErrChecksumMismatch}
 	srvChecksum := httpin.NewServer(useCaseChecksumErr)
-	req1 := httptest.NewRequest(http.MethodPost, "/api/v1/statements/upload", bytes.NewReader([]byte("dummy")))
+	req1 := httptest.NewRequest(http.MethodPost, "/api/v1/statements/upload", bytes.NewReader([]byte("%PDF-1.4\ndummy")))
 	req1.Header.Set("X-Tenant-ID", "22222222-2222-4222-8222-222222222222")
 	rec1 := httptest.NewRecorder()
 	srvChecksum.Handler().ServeHTTP(rec1, req1)
@@ -114,7 +116,7 @@ func TestServer_UploadStatementErrorHandling(t *testing.T) {
 	// 2. Generic error -> 422
 	useCaseGenericErr := &mockIngestUseCase{err: errors.New("parse error")}
 	srvGeneric := httpin.NewServer(useCaseGenericErr)
-	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/statements/upload", bytes.NewReader([]byte("dummy")))
+	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/statements/upload", bytes.NewReader([]byte("%PDF-1.4\ndummy")))
 	req2.Header.Set("X-Tenant-ID", "22222222-2222-4222-8222-222222222222")
 	rec2 := httptest.NewRecorder()
 	srvGeneric.Handler().ServeHTTP(rec2, req2)
@@ -137,6 +139,7 @@ func TestServer_UploadStatementErrorHandling(t *testing.T) {
 }
 
 func TestServer_NfceAndStatementSuccessPaths(t *testing.T) {
+	t.Setenv("APP_ENV", "local")
 	scraper := sefaz.NewSefazNfceScraper(nil)
 	useCaseSuccess := &mockIngestUseCase{
 		res: &in.UploadStatementResult{
@@ -147,8 +150,8 @@ func TestServer_NfceAndStatementSuccessPaths(t *testing.T) {
 	srv := httpin.NewServer(useCaseSuccess).WithNfceScraper(scraper)
 	handler := srv.Handler()
 
-	// NFC-e upload success via gov.br emulation
-	nfcePayload := `{"qrCodeUrl":"https://www.sefaz.rs.gov.br/NFCE/NFCE-COM.aspx?p=432611","cardId":"card-1","paymentMethod":"CREDIT_CARD","idempotencyKey":"sha256-idemp-000000000000001"}`
+	// NFC-e upload success via explicit sefaz-mock:// local emulation
+	nfcePayload := `{"qrCodeUrl":"sefaz-mock://rs/nfce?p=432611","cardId":"card-1","paymentMethod":"CREDIT_CARD","idempotencyKey":"sha256-idemp-000000000000001"}`
 	reqNfceOk := httptest.NewRequest(http.MethodPost, "/api/v1/receipts/nfce", bytes.NewReader([]byte(nfcePayload)))
 	reqNfceOk.Header.Set("X-Tenant-ID", "44444444-4444-4444-8444-444444444444")
 	recNfceOk := httptest.NewRecorder()
@@ -156,7 +159,7 @@ func TestServer_NfceAndStatementSuccessPaths(t *testing.T) {
 	assert.Equal(t, http.StatusOK, recNfceOk.Code)
 
 	// Statement upload success
-	reqStmtOk := httptest.NewRequest(http.MethodPost, "/api/v1/statements/upload", bytes.NewReader([]byte("dummy content")))
+	reqStmtOk := httptest.NewRequest(http.MethodPost, "/api/v1/statements/upload", bytes.NewReader([]byte("%PDF-1.4\ndummy content")))
 	reqStmtOk.Header.Set("X-Tenant-ID", "44444444-4444-4444-8444-444444444444")
 	recStmtOk := httptest.NewRecorder()
 	handler.ServeHTTP(recStmtOk, reqStmtOk)
@@ -164,6 +167,7 @@ func TestServer_NfceAndStatementSuccessPaths(t *testing.T) {
 }
 
 func TestServer_BrotliAndCorsAndNfceError(t *testing.T) {
+	t.Setenv("APP_ENV", "local")
 	srv := httpin.NewServer(nil)
 	handler := srv.Handler()
 
@@ -182,15 +186,16 @@ func TestServer_BrotliAndCorsAndNfceError(t *testing.T) {
 	handler.ServeHTTP(recCors, reqCors)
 	assert.Equal(t, "*", recCors.Header().Get("Access-Control-Allow-Origin"))
 
-	// 3. NFC-e error path (empty URL in scraper -> 502)
+	// 3. NFC-e error path (empty URL in scraper -> 400 Bad Request)
 	reqNfceFail := httptest.NewRequest(http.MethodPost, "/api/v1/receipts/nfce", bytes.NewReader([]byte(`{"qrCodeUrl":""}`)))
 	reqNfceFail.Header.Set("X-Tenant-ID", "77777777-7777-4777-8777-777777777777")
 	recNfceFail := httptest.NewRecorder()
 	handler.ServeHTTP(recNfceFail, reqNfceFail)
-	assert.Equal(t, http.StatusBadGateway, recNfceFail.Code)
+	assert.Equal(t, http.StatusBadRequest, recNfceFail.Code)
 }
 
 func TestServer_ContractSimulateErrorPath(t *testing.T) {
+	t.Setenv("APP_ENV", "local")
 	srv := httpin.NewServer(nil)
 	payload := `{"outstanding_balance":"0.00"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/contracts/simulate", bytes.NewReader([]byte(payload)))
