@@ -6,6 +6,10 @@ Todas as alterações notáveis neste repositório são documentadas neste arqui
 
 ## [Unreleased]
 
+---
+
+## [2.1.0] - 2026-12-07
+
 ### Security
 - **Autenticação JWT/OIDC Fail-Closed (`internal/adapter/in/http/auth.go`, `server.go`, `swagger_and_local_endpoints.go`):** `isLocalDevEnvironment()` restrita exclusivamente a `APP_ENV=local|development` (vazio/desconhecido falha fechado); verificação criptográfica completa (`RS256`/`ES256`/`HS256`, `exp`, `nbf`, `iss`, `aud`), isolamento de headers locais e `/api/v1/auth/dev-token` com JWT HS256 assinado, e derivação exclusiva de `tenant_id`, `sub` e `role` das claims verificadas com correspondência exata contra `X-Tenant-ID`.
 - **Propagação East-West & TLS 1.2+ (`forecast_ledger_client.go`, `nfce_scraper.go`, `cmd/server/main.go`):** Obrigatoriedade de `https://` e TLS 1.2+ fora de `local|development`, propagação fail-closed de credencial Bearer/service-token e validação de consistência de `tenant_id` com o contexto autenticado.
