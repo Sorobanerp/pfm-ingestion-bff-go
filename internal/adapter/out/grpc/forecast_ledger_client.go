@@ -9,17 +9,66 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/dantas-pfm/pfm-ingestion-bff-go/internal/domain"
 	"github.com/dantas-pfm/pfm-ingestion-bff-go/internal/observability"
 	"github.com/shopspring/decimal"
 	"github.com/sony/gobreaker"
 )
 
 type authTokenContextKey struct{}
+type authTenantContextKey struct{}
+
+// WithAuthenticatedTenant binds the cryptographically verified tenant_id to ctx so East-West
+// calls can validate tenant consistency before forwarding requests.
+func WithAuthenticatedTenant(ctx context.Context, tenantID string) context.Context {
+	trimmed := strings.TrimSpace(tenantID)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, authTenantContextKey{}, trimmed)
+}
+
+// AuthenticatedTenantFromContext returns the verified tenant_id stored in ctx, if present.
+func AuthenticatedTenantFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(authTenantContextKey{}).(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+func isLocalEastWestEnv() bool {
+	env := strings.ToLower(strings.TrimSpace(os.Getenv("APP_ENV")))
+	return env == "local" || env == "development"
+}
+
+// ValidateEastWestURL enforces HTTPS/TLS outside explicit APP_ENV=local|development.
+func ValidateEastWestURL(rawURL string) error {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return nil
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Host == "" {
+		return fmt.Errorf("%w: invalid east-west URL", ErrInsecureEastWestTransport)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme == "https" {
+		return nil
+	}
+	if scheme == "http" && isLocalEastWestEnv() {
+		return nil
+	}
+	return fmt.Errorf("%w: scheme %q forbidden outside local/development", ErrInsecureEastWestTransport, scheme)
+}
 
 // WithBearerToken attaches a verified bearer token (or full "Bearer <token>" header value)
 // to ctx so East-West outbound calls forward it to Core Ledger and Forecast Engine.
@@ -58,7 +107,12 @@ const (
 	DefaultMaxIdempotentRetries = 2
 )
 
-var ErrEastWestCircuitOpen = errors.New("east-west gRPC client circuit breaker is OPEN")
+var (
+	ErrEastWestCircuitOpen       = errors.New("east-west gRPC client circuit breaker is OPEN")
+	ErrInsecureEastWestTransport = errors.New("east-west transport requires HTTPS/TLS outside local/development")
+	ErrMissingEastWestAuth       = errors.New("east-west call requires authenticated credential outside local/development")
+	ErrTenantContextMismatch     = errors.New("east-west tenant_id does not match authenticated context")
+)
 
 // UpstreamHTTPError preserves 4xx client errors from East-West services
 // so the BFF does not mask them as 500/502.
@@ -139,6 +193,14 @@ func (c *EastWestGrpcBridgeClient) WithServiceToken(token string) *EastWestGrpcB
 	return c
 }
 
+// WithHTTPClient overrides the underlying HTTP client (e.g. for custom TLS roots in tests).
+func (c *EastWestGrpcBridgeClient) WithHTTPClient(hc *http.Client) *EastWestGrpcBridgeClient {
+	if hc != nil {
+		c.httpClient = hc
+	}
+	return c
+}
+
 func (c *EastWestGrpcBridgeClient) resolveOutboundAuthHeader(ctx context.Context) string {
 	if tok := BearerTokenFromContext(ctx); tok != "" {
 		return formatBearerHeader(tok)
@@ -147,6 +209,20 @@ func (c *EastWestGrpcBridgeClient) resolveOutboundAuthHeader(ctx context.Context
 		return formatBearerHeader(c.serviceToken)
 	}
 	return ""
+}
+
+func (c *EastWestGrpcBridgeClient) validateOutboundSecurity(ctx context.Context, targetURL, tenantID string) (string, error) {
+	if err := ValidateEastWestURL(targetURL); err != nil {
+		return "", err
+	}
+	if ctxTenant := AuthenticatedTenantFromContext(ctx); ctxTenant != "" && tenantID != "" && !strings.EqualFold(ctxTenant, tenantID) {
+		return "", ErrTenantContextMismatch
+	}
+	authHdr := c.resolveOutboundAuthHeader(ctx)
+	if authHdr == "" && !isLocalEastWestEnv() {
+		return "", ErrMissingEastWestAuth
+	}
+	return authHdr, nil
 }
 
 // CircuitState returns the current gobreaker circuit breaker state.
@@ -241,6 +317,10 @@ func (c *EastWestGrpcBridgeClient) SimulateContract(
 	req ContractSimulateRequest,
 ) (map[string]any, error) {
 	if c.forecastEngineURL != "" && !c.isCircuitOpen() {
+		authHdr, secErr := c.validateOutboundSecurity(ctx, c.forecastEngineURL, req.TenantID)
+		if secErr != nil {
+			return nil, secErr
+		}
 		raw, _ := json.Marshal(req)
 		reqCtx, cancel := context.WithTimeout(ctx, DefaultGrpcClientTimeout)
 		httpReq, err := http.NewRequestWithContext(
@@ -254,7 +334,7 @@ func (c *EastWestGrpcBridgeClient) SimulateContract(
 			if req.TenantID != "" {
 				httpReq.Header.Set("X-Tenant-ID", req.TenantID)
 			}
-			if authHdr := c.resolveOutboundAuthHeader(ctx); authHdr != "" {
+			if authHdr != "" {
 				httpReq.Header.Set("Authorization", authHdr)
 			}
 			if tp := observability.TraceparentFromContext(ctx); tp != "" {
@@ -337,6 +417,10 @@ func (c *EastWestGrpcBridgeClient) callCoreLedgerRequest(
 	if c.coreLedgerURL == "" {
 		return map[string]any{"status": "MOCK_SUCCESS", "endpoint": endpoint}, nil
 	}
+	authHdr, secErr := c.validateOutboundSecurity(ctx, c.coreLedgerURL, tenantID)
+	if secErr != nil {
+		return nil, secErr
+	}
 
 	var rawBody []byte
 	if reqBody != nil {
@@ -372,7 +456,7 @@ func (c *EastWestGrpcBridgeClient) callCoreLedgerRequest(
 			if tenantID != "" {
 				httpReq.Header.Set("X-Tenant-ID", tenantID)
 			}
-			if authHdr := c.resolveOutboundAuthHeader(ctx); authHdr != "" {
+			if authHdr != "" {
 				httpReq.Header.Set("Authorization", authHdr)
 			}
 			if tp := observability.TraceparentFromContext(ctx); tp != "" {
@@ -567,6 +651,42 @@ func (c *EastWestGrpcBridgeClient) RequestCryptoShredding(ctx context.Context, t
 		"mfaToken":           mfa,
 	}
 	return c.callCoreLedgerJson(ctx, "/pfm.v1.UserProfileService/RequestCryptoShredding", tenantID, body)
+}
+
+// ReserveMonthlyStatementQuota validates subscription status (ACTIVE/TRIAL) and reserves
+// monthly PDF statement ingestion quota with Core Ledger before persisting or publishing events.
+func (c *EastWestGrpcBridgeClient) ReserveMonthlyStatementQuota(ctx context.Context, tenantID string) error {
+	if !c.HasCoreLedger() {
+		if isLocalEastWestEnv() {
+			return nil
+		}
+		return domain.ErrSubscriptionInactive
+	}
+	res, err := c.callCoreLedgerJson(ctx, "/pfm.v1.CoreLedgerService/ReserveStatementQuota", tenantID, map[string]any{
+		"tenantId": tenantID,
+	})
+	if err != nil {
+		var upstreamErr *UpstreamHTTPError
+		if errors.As(err, &upstreamErr) {
+			switch upstreamErr.StatusCode {
+			case http.StatusPaymentRequired, http.StatusForbidden:
+				return fmt.Errorf("%w: %s", domain.ErrSubscriptionInactive, upstreamErr.Message)
+			case http.StatusTooManyRequests:
+				return fmt.Errorf("%w: %s", domain.ErrQuotaExceeded, upstreamErr.Message)
+			}
+		}
+		return err
+	}
+	if statusStr, ok := res["subscriptionStatus"].(string); ok && statusStr != "" {
+		upper := strings.ToUpper(strings.TrimSpace(statusStr))
+		if upper != "ACTIVE" && upper != "TRIAL" {
+			return fmt.Errorf("%w: status=%s", domain.ErrSubscriptionInactive, upper)
+		}
+	}
+	if allowed, ok := res["allowed"].(bool); ok && !allowed {
+		return domain.ErrQuotaExceeded
+	}
+	return nil
 }
 
 func (c *EastWestGrpcBridgeClient) isCircuitOpen() bool {

@@ -3,7 +3,6 @@ package http
 import (
 	"bytes"
 	"crypto/tls"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +17,7 @@ import (
 	"time"
 
 	grpcout "github.com/dantas-pfm/pfm-ingestion-bff-go/internal/adapter/out/grpc"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/shopspring/decimal"
 )
 
@@ -71,13 +71,104 @@ type NfceItemInput struct {
 	UnitPrice   string `json:"unit_price"`
 }
 
+const (
+	maxLocalNfceCacheEntries = 5000
+	maxLocalEanCacheEntries  = 5000
+	localNfceCacheTTL        = 24 * time.Hour
+)
+
+type ttlTimestampEntry struct {
+	expiresAt time.Time
+}
+
+type ttlDecimalEntry struct {
+	value     decimal.Decimal
+	expiresAt time.Time
+}
+
 var (
 	localTxMu       sync.RWMutex
 	localTxStore    = make(map[string][]LocalTransactionDTO)
 	localCardStore  = make(map[string][]LocalCardDTO)
-	localNfceKeys   = make(map[string]bool)
-	localEanHistory = make(map[string]decimal.Decimal)
+	localNfceKeys   = make(map[string]ttlTimestampEntry)
+	localEanHistory = make(map[string]ttlDecimalEntry)
 )
+
+func hasLocalNfceKeyLocked(key string, now time.Time) bool {
+	entry, ok := localNfceKeys[key]
+	if !ok {
+		return false
+	}
+	if now.After(entry.expiresAt) {
+		delete(localNfceKeys, key)
+		return false
+	}
+	return true
+}
+
+func putLocalNfceKeyLocked(key string, now time.Time) {
+	if len(localNfceKeys) >= maxLocalNfceCacheEntries {
+		for k, v := range localNfceKeys {
+			if now.After(v.expiresAt) {
+				delete(localNfceKeys, k)
+			}
+		}
+		if len(localNfceKeys) >= maxLocalNfceCacheEntries {
+			var oldestKey string
+			var oldestExp time.Time
+			first := true
+			for k, v := range localNfceKeys {
+				if first || v.expiresAt.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = v.expiresAt
+					first = false
+				}
+			}
+			if oldestKey != "" {
+				delete(localNfceKeys, oldestKey)
+			}
+		}
+	}
+	localNfceKeys[key] = ttlTimestampEntry{expiresAt: now.Add(localNfceCacheTTL)}
+}
+
+func getLocalEanPriceLocked(key string, now time.Time) (decimal.Decimal, bool) {
+	entry, ok := localEanHistory[key]
+	if !ok {
+		return decimal.Zero, false
+	}
+	if now.After(entry.expiresAt) {
+		delete(localEanHistory, key)
+		return decimal.Zero, false
+	}
+	return entry.value, true
+}
+
+func putLocalEanPriceLocked(key string, val decimal.Decimal, now time.Time) {
+	if len(localEanHistory) >= maxLocalEanCacheEntries {
+		for k, v := range localEanHistory {
+			if now.After(v.expiresAt) {
+				delete(localEanHistory, k)
+			}
+		}
+		if len(localEanHistory) >= maxLocalEanCacheEntries {
+			var oldestKey string
+			var oldestExp time.Time
+			first := true
+			for k, v := range localEanHistory {
+				if first || v.expiresAt.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = v.expiresAt
+					first = false
+				}
+			}
+			if oldestKey != "" {
+				delete(localEanHistory, oldestKey)
+			}
+		}
+	}
+	localEanHistory[key] = ttlDecimalEntry{value: val, expiresAt: now.Add(localNfceCacheTTL)}
+}
 
 const swaggerIndexHTML = `<!DOCTYPE html>
 <html lang="pt-BR">
@@ -213,16 +304,32 @@ func (s *Server) handleGenerateDevToken(w http.ResponseWriter, r *http.Request) 
 		req.TenantName = "Titular Dantas"
 	}
 
-	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
-	claimsBytes, _ := json.Marshal(map[string]any{
-		"sub":         req.Subject,
-		"tenant_id":   req.TenantID,
-		"tenant_name": req.TenantName,
-		"role":        req.Role,
-		"iat":         time.Now().Unix(),
-	})
-	payload := base64.RawURLEncoding.EncodeToString(claimsBytes)
-	token := header + "." + payload + ".local-dev-sig"
+	now := time.Now()
+	regClaims := jwt.RegisteredClaims{
+		Subject:   req.Subject,
+		IssuedAt:  jwt.NewNumericDate(now),
+		NotBefore: jwt.NewNumericDate(now),
+		ExpiresAt: jwt.NewNumericDate(now.Add(2 * time.Hour)),
+	}
+	if iss := strings.TrimSpace(os.Getenv("JWT_ISSUER")); iss != "" {
+		regClaims.Issuer = iss
+	}
+	if aud := strings.TrimSpace(os.Getenv("JWT_AUDIENCE")); aud != "" {
+		regClaims.Audience = jwt.ClaimStrings{aud}
+	}
+	devClaims := AuthClaims{
+		RegisteredClaims: regClaims,
+		Subject:          req.Subject,
+		TenantID:         req.TenantID,
+		Role:             strings.ToUpper(strings.TrimSpace(req.Role)),
+	}
+	token, signErr := jwt.NewWithClaims(jwt.SigningMethodHS256, devClaims).SignedString([]byte(resolveLocalDevSigningKey()))
+	if signErr != nil {
+		writeJSONWithETagAndCompression(w, r, http.StatusInternalServerError, map[string]string{
+			"error": "failed to sign local dev token",
+		})
+		return
+	}
 
 	writeJSONWithETagAndCompression(w, r, http.StatusOK, map[string]any{
 		"access_token": token,
@@ -306,7 +413,13 @@ func (s *Server) handleCreateCard(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	claims, _ := extractAuthClaims(r)
+	claims, authErr := extractAuthClaims(r)
+	if authErr != nil || claims == nil {
+		writeJSONWithETagAndCompression(w, r, http.StatusUnauthorized, map[string]string{
+			"error": "unauthorized: valid authenticated principal required",
+		})
+		return
+	}
 	if claims.Role == "VIEWER" {
 		writeJSONWithETagAndCompression(w, r, http.StatusForbidden, map[string]string{
 			"error": "forbidden: VIEWER role cannot create cards or accounts",
@@ -422,7 +535,13 @@ func (s *Server) handleCreateTransaction(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	claims, _ := extractAuthClaims(r)
+	claims, authErr := extractAuthClaims(r)
+	if authErr != nil || claims == nil {
+		writeJSONWithETagAndCompression(w, r, http.StatusUnauthorized, map[string]string{
+			"error": "unauthorized: valid authenticated principal required",
+		})
+		return
+	}
 	if claims.Role == "VIEWER" {
 		writeJSONWithETagAndCompression(w, r, http.StatusForbidden, map[string]string{
 			"error": "forbidden: VIEWER role cannot create or mutate ledger transactions (RBAC Zero-Trust)",
@@ -586,17 +705,23 @@ func (s *Server) handleCreateTransaction(w http.ResponseWriter, r *http.Request)
 	}
 	localTxStore[tenantID] = append(localTxStore[tenantID], tx)
 
-	// Sensitize credit card available limit by full purchase amount (RN02)
-	cards := localCardStore[tenantID]
-	for i := range cards {
-		if avail, err := decimal.NewFromString(cards[i].AvailableLimit); err == nil {
-			cards[i].AvailableLimit = avail.Sub(amtDec).StringFixed(2)
+	// Sensitize ONLY the credit card matching req.CardID for this tenant (RN02)
+	targetCardID := strings.TrimSpace(req.CardID)
+	if targetCardID != "" {
+		cards := localCardStore[tenantID]
+		for i := range cards {
+			if cards[i].CardID == targetCardID {
+				if avail, err := decimal.NewFromString(cards[i].AvailableLimit); err == nil {
+					cards[i].AvailableLimit = avail.Sub(amtDec).StringFixed(2)
+				}
+				break
+			}
 		}
+		localCardStore[tenantID] = cards
 	}
-	localCardStore[tenantID] = cards
 	localTxMu.Unlock()
 
-	if coreURL := strings.TrimSpace(os.Getenv("CORE_LEDGER_HTTP_URL")); coreURL != "" {
+	if coreURL := strings.TrimSpace(os.Getenv("CORE_LEDGER_HTTP_URL")); coreURL != "" && grpcout.ValidateEastWestURL(coreURL) == nil {
 		ledgerPayload, _ := json.Marshal(map[string]any{
 			"tenantId":        tenantID,
 			"idempotencyKey":  fmt.Sprintf("tx-%s-%d", tenantID, idx),
@@ -653,7 +778,13 @@ func (s *Server) handleUpdateTransaction(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	claims, _ := extractAuthClaims(r)
+	claims, authErr := extractAuthClaims(r)
+	if authErr != nil || claims == nil {
+		writeJSONWithETagAndCompression(w, r, http.StatusUnauthorized, map[string]string{
+			"error": "unauthorized: valid authenticated principal required",
+		})
+		return
+	}
 	if claims.Role == "VIEWER" {
 		writeJSONWithETagAndCompression(w, r, http.StatusForbidden, map[string]string{
 			"error": "forbidden: VIEWER role cannot modify transactions",
@@ -696,7 +827,13 @@ func (s *Server) handleRefundTransaction(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	claims, _ := extractAuthClaims(r)
+	claims, authErr := extractAuthClaims(r)
+	if authErr != nil || claims == nil {
+		writeJSONWithETagAndCompression(w, r, http.StatusUnauthorized, map[string]string{
+			"error": "unauthorized: valid authenticated principal required",
+		})
+		return
+	}
 	if claims.Role == "VIEWER" {
 		writeJSONWithETagAndCompression(w, r, http.StatusForbidden, map[string]string{
 			"error": "forbidden: VIEWER role cannot refund or delete transactions",
@@ -727,6 +864,21 @@ func (s *Server) handleRefundTransaction(w http.ResponseWriter, r *http.Request)
 	for i := range items {
 		if items[i].ID == txID {
 			orig := items[i]
+			if strings.EqualFold(orig.EntryType, "REFUND_CREDIT") {
+				writeJSONWithETagAndCompression(w, r, http.StatusUnprocessableEntity, map[string]string{
+					"error": "cannot refund a REFUND_CREDIT transaction",
+				})
+				return
+			}
+			for _, existing := range items {
+				if strings.EqualFold(existing.EntryType, "REFUND_CREDIT") && existing.OriginalTransactionID == orig.ID {
+					writeJSONWithETagAndCompression(w, r, http.StatusConflict, map[string]string{
+						"error": "duplicate refund: original transaction has already been refunded",
+					})
+					return
+				}
+			}
+
 			origAmt, _ := decimal.NewFromString(orig.Amount)
 			origCompSpend, _ := decimal.NewFromString(orig.CurrentCompetenceSpend)
 
@@ -750,14 +902,19 @@ func (s *Server) handleRefundTransaction(w http.ResponseWriter, r *http.Request)
 			}
 			localTxStore[tenantID] = append(items, refundEntry)
 
-			// Restore credit card available limit (RN03)
-			cards := localCardStore[tenantID]
-			for c := range cards {
-				if avail, err := decimal.NewFromString(cards[c].AvailableLimit); err == nil {
-					cards[c].AvailableLimit = avail.Add(origAmt).StringFixed(2)
+			// Restore available limit ONLY on the card matching orig.CardID (RN03)
+			if targetCardID := strings.TrimSpace(orig.CardID); targetCardID != "" {
+				cards := localCardStore[tenantID]
+				for c := range cards {
+					if cards[c].CardID == targetCardID {
+						if avail, err := decimal.NewFromString(cards[c].AvailableLimit); err == nil {
+							cards[c].AvailableLimit = avail.Add(origAmt).StringFixed(2)
+						}
+						break
+					}
 				}
+				localCardStore[tenantID] = cards
 			}
-			localCardStore[tenantID] = cards
 
 			writeJSONWithETagAndCompression(w, r, http.StatusCreated, refundEntry)
 			return

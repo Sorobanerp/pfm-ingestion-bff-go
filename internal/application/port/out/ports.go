@@ -35,3 +35,9 @@ type ObjectStoragePort interface {
 type EventPublisherPort interface {
 	PublishStatementTransactions(ctx context.Context, statement *domain.Statement) error
 }
+
+// SubscriptionQuotaPort validates tenant subscription status and reserves monthly ingestion quota
+// before persisting encrypted statements or publishing domain events.
+type SubscriptionQuotaPort interface {
+	ReserveMonthlyStatementQuota(ctx context.Context, tenantID string) error
+}

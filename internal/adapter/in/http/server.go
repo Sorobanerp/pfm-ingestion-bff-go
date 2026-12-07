@@ -19,6 +19,7 @@ import (
 
 	"github.com/andybalholm/brotli"
 	grpcout "github.com/dantas-pfm/pfm-ingestion-bff-go/internal/adapter/out/grpc"
+	"github.com/dantas-pfm/pfm-ingestion-bff-go/internal/adapter/out/pdf"
 	"github.com/dantas-pfm/pfm-ingestion-bff-go/internal/adapter/out/sefaz"
 	"github.com/dantas-pfm/pfm-ingestion-bff-go/internal/application/port/in"
 	"github.com/dantas-pfm/pfm-ingestion-bff-go/internal/domain"
@@ -243,14 +244,16 @@ func (s *Server) handleStatementUpload(w http.ResponseWriter, r *http.Request) {
 
 	lowerName := strings.ToLower(fileName)
 	contentType := strings.ToLower(r.Header.Get("Content-Type"))
+	trimmedPayload := bytes.TrimLeft(payloadBytes, " \t\r\n")
 	if strings.HasSuffix(lowerName, ".exe") ||
 		strings.HasSuffix(lowerName, ".bat") ||
 		strings.HasSuffix(lowerName, ".sh") ||
 		strings.Contains(contentType, "application/x-msdownload") ||
 		strings.Contains(contentType, "application/x-executable") ||
-		bytes.HasPrefix(payloadBytes, []byte("MZ")) {
+		bytes.HasPrefix(payloadBytes, []byte("MZ")) ||
+		!bytes.HasPrefix(trimmedPayload, []byte("%PDF-")) {
 		writeJSONWithETagAndCompression(w, r, http.StatusUnsupportedMediaType, map[string]string{
-			"error": "unsupported media type: only PDF / financial statement streams are allowed (ADR-006)",
+			"error": "unsupported media type: only valid PDF (%PDF-) financial statement streams are allowed (ADR-006)",
 		})
 		return
 	}
@@ -268,8 +271,15 @@ func (s *Server) handleStatementUpload(w http.ResponseWriter, r *http.Request) {
 	res, err := s.ingestUseCase.IngestStatement(r.Context(), cmd)
 	if err != nil {
 		status := http.StatusUnprocessableEntity
-		if errors.Is(err, domain.ErrChecksumMismatch) {
+		switch {
+		case errors.Is(err, domain.ErrChecksumMismatch):
 			status = http.StatusConflict
+		case errors.Is(err, domain.ErrSubscriptionInactive):
+			status = http.StatusPaymentRequired
+		case errors.Is(err, domain.ErrQuotaExceeded):
+			status = http.StatusTooManyRequests
+		case errors.Is(err, pdf.ErrInvalidPDFSignature):
+			status = http.StatusUnsupportedMediaType
 		}
 		writeJSONWithETagAndCompression(w, r, status, map[string]string{
 			"error": err.Error(),
@@ -362,9 +372,15 @@ func (s *Server) handleNfceReceiptUpload(w http.ResponseWriter, r *http.Request)
 			writeJSONWithETagAndCompression(w, r, http.StatusOK, res)
 			return
 		}
+		if !isLocalDevEnvironment() {
+			writeJSONWithETagAndCompression(w, r, http.StatusServiceUnavailable, map[string]string{
+				"error": "core ledger upstream is required for NFC-e access_key ingestion outside local/development",
+			})
+			return
+		}
 		nfceStoreKey := tenantID + ":" + accessKey
 		localTxMu.Lock()
-		if localNfceKeys[nfceStoreKey] {
+		if hasLocalNfceKeyLocked(nfceStoreKey, time.Now()) {
 			localTxMu.Unlock()
 			writeJSONWithETagAndCompression(w, r, http.StatusConflict, map[string]string{
 				"error":      "duplicate SEFAZ NFC-e 44-digit access_key already ingested for tenant",
@@ -372,14 +388,15 @@ func (s *Server) handleNfceReceiptUpload(w http.ResponseWriter, r *http.Request)
 			})
 			return
 		}
-		localNfceKeys[nfceStoreKey] = true
+		putLocalNfceKeyLocked(nfceStoreKey, time.Now())
 
 		inflationAlerts := make([]map[string]any, 0)
+		now := time.Now()
 		for _, item := range req.Items {
 			eanKey := tenantID + ":" + strings.TrimSpace(item.EAN)
 			currPrice, err := decimal.NewFromString(strings.TrimSpace(item.UnitPrice))
 			if err == nil && item.EAN != "" {
-				if prevPrice, exists := localEanHistory[eanKey]; exists {
+				if prevPrice, exists := getLocalEanPriceLocked(eanKey, now); exists {
 					if prevPrice.IsPositive() && currPrice.GreaterThan(prevPrice) {
 						pct := currPrice.Sub(prevPrice).Mul(decimal.NewFromInt(100)).DivRound(prevPrice, 2)
 						inflationAlerts = append(inflationAlerts, map[string]any{
@@ -392,7 +409,7 @@ func (s *Server) handleNfceReceiptUpload(w http.ResponseWriter, r *http.Request)
 						})
 					}
 				}
-				localEanHistory[eanKey] = currPrice
+				putLocalEanPriceLocked(eanKey, currPrice, now)
 			}
 		}
 		localTxMu.Unlock()
@@ -418,7 +435,13 @@ func (s *Server) handleNfceReceiptUpload(w http.ResponseWriter, r *http.Request)
 		req.IdempotencyKey,
 	)
 	if err != nil {
-		writeJSONWithETagAndCompression(w, r, http.StatusBadGateway, map[string]string{
+		status := http.StatusBadGateway
+		if errors.Is(err, sefaz.ErrInvalidNfceURL) || errors.Is(err, sefaz.ErrSSRFBlocked) {
+			status = http.StatusBadRequest
+		} else if errors.Is(err, sefaz.ErrNfceResponseTooBig) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		writeJSONWithETagAndCompression(w, r, status, map[string]string{
 			"error": err.Error(),
 		})
 		return
@@ -432,46 +455,29 @@ func (s *Server) handleNfceReceiptUpload(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) requireTenantID(w http.ResponseWriter, r *http.Request) (string, bool) {
 	headerTenantID := strings.TrimSpace(r.Header.Get("X-Tenant-ID"))
-	authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
-	if !isLocalDevEnvironment() && authHeader == "" {
-		writeJSONWithETagAndCompression(w, r, http.StatusUnauthorized, map[string]string{
-			"error": "missing or invalid authorization header (Bearer token required in production)",
-		})
-		return "", false
-	}
-
 	claims, err := extractAuthClaims(r)
-	if err != nil {
+	if err != nil || claims == nil {
 		writeJSONWithETagAndCompression(w, r, http.StatusUnauthorized, map[string]string{
-			"error": "unauthorized: invalid or expired JWT signature",
+			"error": "unauthorized: valid authenticated principal required",
 		})
 		return "", false
 	}
 
-	if claims != nil {
-		if claims.TenantID != "" && headerTenantID != "" && !strings.EqualFold(claims.TenantID, headerTenantID) {
-			writeJSONWithETagAndCompression(w, r, http.StatusForbidden, map[string]string{
-				"error": "forbidden: JWT claims.tenant_id does not match X-Tenant-ID header (OWASP A01 Zero-Trust)",
-			})
-			return "", false
-		}
-		if claims.Role == "VIEWER" && (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete) {
-			writeJSONWithETagAndCompression(w, r, http.StatusForbidden, map[string]string{
-				"error": "forbidden: VIEWER role cannot perform write operations (OWASP A01 RBAC)",
-			})
-			return "", false
-		}
+	if claims.TenantID != "" && headerTenantID != "" && !strings.EqualFold(claims.TenantID, headerTenantID) {
+		writeJSONWithETagAndCompression(w, r, http.StatusForbidden, map[string]string{
+			"error": "forbidden: JWT claims.tenant_id does not match X-Tenant-ID header (OWASP A01 Zero-Trust)",
+		})
+		return "", false
+	}
+	if claims.Role == "VIEWER" && (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete) {
+		writeJSONWithETagAndCompression(w, r, http.StatusForbidden, map[string]string{
+			"error": "forbidden: VIEWER role cannot perform write operations (OWASP A01 RBAC)",
+		})
+		return "", false
 	}
 
-	// Zero-Trust: tenant_id is extracted EXCLUSIVELY from verified JWT claims when Authorization is present
-	// (or in non-local environments). An external X-Tenant-ID header can never forge or override tenant_id.
-	var tenantID string
-	if claims != nil && claims.TenantID != "" {
-		tenantID = strings.TrimSpace(claims.TenantID)
-	} else if authHeader == "" && isLocalDevEnvironment() {
-		tenantID = headerTenantID
-	}
-
+	// Zero-Trust: tenant_id is derived EXCLUSIVELY from verified claims.
+	tenantID := strings.TrimSpace(claims.TenantID)
 	if tenantID == "" || !reUUID.MatchString(tenantID) {
 		writeJSONWithETagAndCompression(w, r, http.StatusUnauthorized, map[string]string{
 			"error": "missing or invalid verified tenant_id claim (Zero-Trust ADR-006)",
@@ -485,6 +491,7 @@ func (s *Server) requireTenantID(w http.ResponseWriter, r *http.Request) (string
 		})
 		return "", false
 	}
+	*r = *r.WithContext(grpcout.WithAuthenticatedTenant(r.Context(), tenantID))
 	return tenantID, true
 }
 
@@ -590,23 +597,12 @@ func (s *Server) withMiddlewares(next http.Handler) http.Handler {
 			}
 		}
 
-		var reqPreview string
+		// Enforce JSON body size limit without buffering/logging payload_preview (LGPD Zero-PII logs).
 		isUploadStream := strings.HasPrefix(r.URL.Path, "/api/v1/statements/upload") ||
 			strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/pdf") ||
 			strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/")
 		if r.Body != nil && !isUploadStream {
 			r.Body = http.MaxBytesReader(w, r.Body, MaxJSONBodyBytes)
-			bodyBytes, err := io.ReadAll(r.Body)
-			if err == nil {
-				r.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
-				previewLen := len(bodyBytes)
-				if previewLen > 400 {
-					previewLen = 400
-				}
-				reqPreview = observability.MaskSensitivePII(string(bodyBytes[:previewLen]))
-			}
-		} else if r.Header.Get("X-File-Name") != "" {
-			reqPreview = "[BINARY_STREAM:" + r.Header.Get("X-File-Name") + "]"
 		}
 
 		extractedCtx := otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header))
@@ -650,9 +646,9 @@ func (s *Server) withMiddlewares(next http.Handler) http.Handler {
 		} else if crw.statusCode >= 400 {
 			level = "WARN"
 		}
-		envName := os.Getenv("APP_ENV")
+		envName := strings.TrimSpace(os.Getenv("APP_ENV"))
 		if envName == "" {
-			envName = "local"
+			envName = "production"
 		}
 		tpParts := strings.Split(tp, "-")
 		traceID := r.Header.Get("X-Datadog-Trace-ID")
@@ -677,11 +673,10 @@ func (s *Server) withMiddlewares(next http.Handler) http.Handler {
 			"traceparent":             tp,
 			"tenant_id":               r.Header.Get("X-Tenant-ID"),
 			"http.method":             r.Method,
-			"http.url":                r.URL.RequestURI(),
+			"http.url":                observability.MaskSensitivePII(r.URL.Path),
 			"http.status_code":        crw.statusCode,
 			"http.auth_header_masked": maskAuthorizationHeader(r.Header.Get("Authorization")),
 			"duration_ms":             time.Since(start).Milliseconds(),
-			"payload_preview":         reqPreview,
 		}
 		if crw.statusCode >= 400 {
 			logEntry["error.stack"] = observability.MaskSensitivePII(crw.respPreview.String())

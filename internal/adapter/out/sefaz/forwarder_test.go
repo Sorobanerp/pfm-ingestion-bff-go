@@ -12,6 +12,7 @@ import (
 )
 
 func TestHttpGrpcBridgeForwarder(t *testing.T) {
+	t.Setenv("APP_ENV", "local")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "tenant-sefaz", r.Header.Get("X-Tenant-ID"))
 		assert.Equal(t, "/pfm.v1.CoreLedgerService/ProcessReceipt", r.URL.Path)
@@ -53,6 +54,7 @@ func TestHttpGrpcBridgeForwarder(t *testing.T) {
 }
 
 func TestHttpGrpcBridgeForwarder_BadJSONAndNetworkError(t *testing.T) {
+	t.Setenv("APP_ENV", "local")
 	// Bad JSON response
 	srvBadJSON := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -75,4 +77,24 @@ func TestHttpGrpcBridgeForwarder_BadJSONAndNetworkError(t *testing.T) {
 	forwarderNetErr := NewHttpGrpcBridgeForwarder("http://127.0.0.1:59998")
 	_, err = forwarderNetErr.ForwardReceipt(context.Background(), receipt)
 	assert.Error(t, err)
+
+	// Prod mode enforces HTTPS and credentials
+	t.Setenv("APP_ENV", "prod")
+	_, err = forwarder.ForwardReceipt(context.Background(), receipt)
+	assert.Error(t, err)
+
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"receiptId":"rcpt-tls","reconciliationStatus":"RECONCILED"}`))
+	}))
+	defer tlsSrv.Close()
+	fwdTLS := NewHttpGrpcBridgeForwarder(tlsSrv.URL)
+	fwdTLS.client = tlsSrv.Client()
+	fwdTLS.serviceToken = ""
+	_, err = fwdTLS.ForwardReceipt(context.Background(), receipt)
+	assert.Error(t, err)
+	fwdTLS.serviceToken = "svc-tok"
+	respTLS, err := fwdTLS.ForwardReceipt(context.Background(), receipt)
+	require.NoError(t, err)
+	assert.Equal(t, "rcpt-tls", respTLS.ReceiptID)
 }
