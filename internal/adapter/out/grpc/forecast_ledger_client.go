@@ -403,12 +403,16 @@ func (c *EastWestGrpcBridgeClient) ListTenants(ctx context.Context, pageSize int
 	return res, err
 }
 
-func (c *EastWestGrpcBridgeClient) CreateTenant(ctx context.Context, tenantID, tenantName, ownerEmail, plan string) (map[string]any, error) {
+func (c *EastWestGrpcBridgeClient) CreateTenant(ctx context.Context, tenantID, displayName, ownerEmail, holderType, plan string) (map[string]any, error) {
+	if holderType == "" {
+		holderType = "PF"
+	}
 	body := map[string]any{
-		"tenantId":   tenantID,
-		"tenantName": tenantName,
-		"ownerEmail": ownerEmail,
-		"plan":       plan,
+		"tenantId":    tenantID,
+		"displayName": displayName,
+		"ownerEmail":  ownerEmail,
+		"holderType":  holderType,
+		"plan":        plan,
 	}
 	return c.callCoreLedgerJson(ctx, "/pfm.v1.TenantAdminService/CreateTenant", tenantID, body)
 }
@@ -435,45 +439,22 @@ func (c *EastWestGrpcBridgeClient) GetPlatformMetrics(ctx context.Context, perio
 	return c.callCoreLedgerJson(ctx, "/pfm.v1.TenantAdminService/GetPlatformMetrics", "", body)
 }
 
-func (c *EastWestGrpcBridgeClient) GetUserProfile(ctx context.Context, tenantID, userSubject string) (map[string]any, error) {
+func (c *EastWestGrpcBridgeClient) GetUserProfile(ctx context.Context, tenantID, ownerUserID string) (map[string]any, error) {
 	body := map[string]any{
 		"tenantId":    tenantID,
-		"userSubject": userSubject,
+		"ownerUserId": ownerUserID,
 	}
 	return c.callCoreLedgerJson(ctx, "/pfm.v1.UserProfileService/GetUserProfile", tenantID, body)
 }
 
-func (c *EastWestGrpcBridgeClient) UpdateUserProfile(ctx context.Context, tenantID, userSubject, fullName string) (map[string]any, error) {
+func (c *EastWestGrpcBridgeClient) UpdateUserProfile(ctx context.Context, tenantID, ownerUserID, displayName, holderType string) (map[string]any, error) {
 	body := map[string]any{
 		"tenantId":    tenantID,
-		"userSubject": userSubject,
-		"fullName":    fullName,
+		"ownerUserId": ownerUserID,
+		"displayName": displayName,
+		"holderType":  holderType,
 	}
 	return c.callCoreLedgerJson(ctx, "/pfm.v1.UserProfileService/UpdateUserProfile", tenantID, body)
-}
-
-func (c *EastWestGrpcBridgeClient) ListFamilyMembers(ctx context.Context, tenantID string) (map[string]any, error) {
-	body := map[string]any{"tenantId": tenantID}
-	return c.callCoreLedgerJson(ctx, "/pfm.v1.UserProfileService/ListFamilyMembers", tenantID, body)
-}
-
-func (c *EastWestGrpcBridgeClient) InviteFamilyMember(ctx context.Context, tenantID, email, fullName, role, allowance string) (map[string]any, error) {
-	body := map[string]any{
-		"tenantId":          tenantID,
-		"email":             email,
-		"fullName":          fullName,
-		"role":              role,
-		"spendingAllowance": allowance,
-	}
-	return c.callCoreLedgerJson(ctx, "/pfm.v1.UserProfileService/InviteFamilyMember", tenantID, body)
-}
-
-func (c *EastWestGrpcBridgeClient) RemoveFamilyMember(ctx context.Context, tenantID, memberID string) (map[string]any, error) {
-	body := map[string]any{
-		"tenantId": tenantID,
-		"memberId": memberID,
-	}
-	return c.callCoreLedgerJson(ctx, "/pfm.v1.UserProfileService/RemoveFamilyMember", tenantID, body)
 }
 
 func (c *EastWestGrpcBridgeClient) GetCategoryBudgets(ctx context.Context, tenantID string) (map[string]any, error) {
@@ -501,19 +482,19 @@ func (c *EastWestGrpcBridgeClient) SetCardPdfPassword(ctx context.Context, tenan
 	return c.callCoreLedgerJson(ctx, "/pfm.v1.UserProfileService/SetCardPdfPassword", tenantID, body)
 }
 
-func (c *EastWestGrpcBridgeClient) ExportUserData(ctx context.Context, tenantID, userID, format string) (map[string]any, error) {
+func (c *EastWestGrpcBridgeClient) ExportUserData(ctx context.Context, tenantID, ownerUserID, format string) (map[string]any, error) {
 	body := map[string]any{
-		"tenantId": tenantID,
-		"userId":   userID,
-		"format":   format,
+		"tenantId":    tenantID,
+		"ownerUserId": ownerUserID,
+		"format":      format,
 	}
 	return c.callCoreLedgerJson(ctx, "/pfm.v1.UserProfileService/ExportUserData", tenantID, body)
 }
 
-func (c *EastWestGrpcBridgeClient) RequestCryptoShredding(ctx context.Context, tenantID, userID, phrase, mfa string) (map[string]any, error) {
+func (c *EastWestGrpcBridgeClient) RequestCryptoShredding(ctx context.Context, tenantID, ownerUserID, phrase, mfa string) (map[string]any, error) {
 	body := map[string]any{
 		"tenantId":           tenantID,
-		"userId":             userID,
+		"ownerUserId":        ownerUserID,
 		"confirmationPhrase": phrase,
 		"mfaToken":           mfa,
 	}

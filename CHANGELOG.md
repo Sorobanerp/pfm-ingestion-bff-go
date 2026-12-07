@@ -6,6 +6,14 @@ Todas as alterações notáveis neste repositório são documentadas neste arqui
 
 ## [Unreleased]
 
+---
+
+## [2.0.0] - 2026-12-06
+
+### Breaking Changes
+- **Domínio Single-Owner (PF / PJ):** Removidas rotas HTTP de família/membros/convites (`GET/POST /api/v1/profile/members`, `DELETE /api/v1/profile/members/{member_id}`), middleware `requireFamilyOwnerOrMember` e métodos East-West `ListFamilyMembers`, `InviteFamilyMember` e `RemoveFamilyMember`.
+- Consolidados payloads de perfil e onboarding de tenant para titular único PF/PJ (`holder_type`: `PF` | `PJ`, `owner_user_id`, `display_name`) e plano `BUSINESS_PJ`.
+
 ### Added
 - Suporte ao adaptador **Upstash Kafka Serverless (`SASL_SSL` / SCRAM-SHA-256 + TLS 1.2)** via `NewUpstashStatementEventProducer` e `NewStatementEventProducerFromEnv`.
 - Integração de Circuit Breaker com `github.com/sony/gobreaker` e retry idempotente (timeout 3s) no cliente East-West gRPC (`EastWestGrpcBridgeClient`).

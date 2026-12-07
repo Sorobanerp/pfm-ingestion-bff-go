@@ -51,15 +51,18 @@ func setupMockCoreLedger(t *testing.T) (*httptest.Server, *httpin.Server) {
 		case "/pfm.v1.TenantAdminService/GetPlatformMetrics":
 			_ = json.NewEncoder(w).Encode(map[string]any{"totalTenants": 42})
 		case "/pfm.v1.UserProfileService/GetUserProfile":
-			_ = json.NewEncoder(w).Encode(map[string]any{"fullName": "Maria Silva", "familyRole": "OWNER"})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"owner_user_id": "owner_1",
+				"display_name":  "Maria Silva",
+				"holder_type":   "PF",
+			})
 		case "/pfm.v1.UserProfileService/UpdateUserProfile":
-			_ = json.NewEncoder(w).Encode(map[string]any{"fullName": "Maria Nova", "status": "UPDATED"})
-		case "/pfm.v1.UserProfileService/ListFamilyMembers":
-			_ = json.NewEncoder(w).Encode(map[string]any{"members": []any{}})
-		case "/pfm.v1.UserProfileService/InviteFamilyMember":
-			_ = json.NewEncoder(w).Encode(map[string]any{"memberId": "22222222-2222-4222-8222-222222222222"})
-		case "/pfm.v1.UserProfileService/RemoveFamilyMember":
-			_ = json.NewEncoder(w).Encode(map[string]any{"status": "REMOVED"})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"owner_user_id": "owner_1",
+				"display_name":  "Maria Nova LTDA",
+				"holder_type":   "PJ",
+				"status":        "UPDATED",
+			})
 		case "/pfm.v1.UserProfileService/GetCategoryBudgets":
 			_ = json.NewEncoder(w).Encode(map[string]any{"budgets": []any{}})
 		case "/pfm.v1.UserProfileService/SetCategoryBudget":
@@ -146,14 +149,12 @@ func TestUserProfileEndpoints_ZeroTrustLGPDAndRBAC(t *testing.T) {
 	handler := srv.Handler()
 
 	tenantID := "11111111-1111-4111-8111-111111111111"
-	memberID := "22222222-2222-4222-8222-222222222222"
 	cardID := "33333333-3333-4333-8333-333333333333"
 
 	adminToken := createTestJwt("admin_1", tenantID, "PLATFORM_ADMIN")
 	ownerToken := createTestJwt("owner_1", tenantID, "OWNER")
-	viewerToken := createTestJwt("viewer_1", tenantID, "VIEWER")
 
-	// 1. Zero-Trust LGPD: PLATFORM_ADMIN is FORBIDDEN from reading or modifying profile/family data
+	// 1. Zero-Trust LGPD: PLATFORM_ADMIN is FORBIDDEN from reading or modifying private profile data
 	req, _ := http.NewRequest(http.MethodGet, "/api/v1/profile", nil)
 	req.Header.Set("Authorization", "Bearer "+adminToken)
 	req.Header.Set("X-Tenant-ID", tenantID)
@@ -162,12 +163,12 @@ func TestUserProfileEndpoints_ZeroTrustLGPDAndRBAC(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, rec.Code)
 	assert.Contains(t, rec.Body.String(), "Zero-Trust LGPD")
 
+	// Removed family/member routes must return 404 Not Found
 	req, _ = http.NewRequest(http.MethodGet, "/api/v1/profile/members", nil)
-	req.Header.Set("Authorization", "Bearer "+adminToken)
-	req.Header.Set("X-Tenant-ID", tenantID)
+	req.Header.Set("Authorization", "Bearer "+ownerToken)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	assert.Equal(t, http.StatusForbidden, rec.Code)
+	assert.Equal(t, http.StatusNotFound, rec.Code)
 
 	// 2. Unauthenticated -> 401
 	req, _ = http.NewRequest(http.MethodGet, "/api/v1/profile", nil)
@@ -182,37 +183,24 @@ func TestUserProfileEndpoints_ZeroTrustLGPDAndRBAC(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusOK, rec.Code)
 	assert.Contains(t, rec.Body.String(), "Maria Silva")
+	assert.Contains(t, rec.Body.String(), `"holder_type":"PF"`)
 
-	// 4. OWNER updating profile -> 200 OK
-	req, _ = http.NewRequest(http.MethodPut, "/api/v1/profile", bytes.NewBufferString(`{"full_name":"Maria Nova"}`))
+	// 4. OWNER updating Single-Owner PF/PJ profile -> 200 OK
+	req, _ = http.NewRequest(http.MethodPut, "/api/v1/profile", bytes.NewBufferString(`{"display_name":"Maria Nova LTDA","holder_type":"PJ"}`))
 	req.Header.Set("Authorization", "Bearer "+ownerToken)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), "Maria Nova LTDA")
 
-	// 5. OWNER listing and inviting family members -> 200 OK, 201 Created
-	req, _ = http.NewRequest(http.MethodGet, "/api/v1/profile/members", nil)
+	// 4b. Invalid holder_type -> 400 Bad Request
+	req, _ = http.NewRequest(http.MethodPut, "/api/v1/profile", bytes.NewBufferString(`{"display_name":"Maria","holder_type":"FAMILY"}`))
 	req.Header.Set("Authorization", "Bearer "+ownerToken)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
 
-	invitePayload := `{"email":"filho@email.com","full_name":"Filho Silva","role":"MEMBER","spending_allowance":"500.0000"}`
-	req, _ = http.NewRequest(http.MethodPost, "/api/v1/profile/members", bytes.NewBufferString(invitePayload))
-	req.Header.Set("Authorization", "Bearer "+ownerToken)
-	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-	assert.Equal(t, http.StatusCreated, rec.Code)
-	assert.Contains(t, rec.Body.String(), memberID)
-
-	// 6. OWNER removing family member -> 204 No Content
-	req, _ = http.NewRequest(http.MethodDelete, "/api/v1/profile/members/"+memberID, nil)
-	req.Header.Set("Authorization", "Bearer "+ownerToken)
-	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-	assert.Equal(t, http.StatusNoContent, rec.Code)
-
-	// 7. OWNER managing category budgets -> 200 OK
+	// 5. OWNER managing category budgets -> 200 OK
 	req, _ = http.NewRequest(http.MethodGet, "/api/v1/profile/budgets", nil)
 	req.Header.Set("Authorization", "Bearer "+ownerToken)
 	rec = httptest.NewRecorder()
@@ -241,33 +229,13 @@ func TestUserProfileEndpoints_ZeroTrustLGPDAndRBAC(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusAccepted, rec.Code)
 
-	// 10. OWNER requesting Crypto Shredding -> 200 OK
+	// 8. OWNER requesting Crypto Shredding -> 200 OK
 	shredPayload := `{"confirmation_phrase":"EXCLUIR DADOS DEFINITIVAMENTE","mfa_token":"987654"}`
 	req, _ = http.NewRequest(http.MethodPost, "/api/v1/profile/crypto-shred", bytes.NewBufferString(shredPayload))
 	req.Header.Set("Authorization", "Bearer "+ownerToken)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusOK, rec.Code)
-
-	// 11. VIEWER can read but CANNOT mutate (403 Forbidden)
-	req, _ = http.NewRequest(http.MethodGet, "/api/v1/profile/budgets", nil)
-	req.Header.Set("Authorization", "Bearer "+viewerToken)
-	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-	assert.Equal(t, http.StatusOK, rec.Code)
-
-	req, _ = http.NewRequest(http.MethodPost, "/api/v1/profile/budgets", bytes.NewBufferString(budgetPayload))
-	req.Header.Set("Authorization", "Bearer "+viewerToken)
-	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-	assert.Equal(t, http.StatusForbidden, rec.Code)
-	assert.Contains(t, rec.Body.String(), "VIEWER")
-
-	req, _ = http.NewRequest(http.MethodDelete, "/api/v1/profile/members/"+memberID, nil)
-	req.Header.Set("Authorization", "Bearer "+viewerToken)
-	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-	assert.Equal(t, http.StatusForbidden, rec.Code)
 }
 
 func TestEastWestGrpcBridgeClient_CircuitBreakerState(t *testing.T) {
@@ -326,7 +294,6 @@ func TestAdminAndProfileEndpoints_ErrorBranchesAndAuth(t *testing.T) {
 	}{
 		{http.MethodPut, "/api/v1/admin/tenants/invalid-uuid/plan", adminToken, `{}`, http.StatusBadRequest},
 		{http.MethodPut, "/api/v1/admin/tenants/invalid-uuid/status", adminToken, `{}`, http.StatusBadRequest},
-		{http.MethodDelete, "/api/v1/profile/members/invalid-uuid", ownerToken, ``, http.StatusBadRequest},
 		{http.MethodPost, "/api/v1/profile/cards/invalid-uuid/pdf-password", ownerToken, `{}`, http.StatusBadRequest},
 		{http.MethodPut, "/api/v1/admin/tenants/11111111-1111-4111-8111-111111111111/plan", adminToken, `{bad`, http.StatusBadRequest},
 		{http.MethodPut, "/api/v1/admin/tenants/11111111-1111-4111-8111-111111111111/plan", adminToken, `{}`, http.StatusBadRequest},
@@ -334,7 +301,6 @@ func TestAdminAndProfileEndpoints_ErrorBranchesAndAuth(t *testing.T) {
 		{http.MethodPut, "/api/v1/admin/tenants/11111111-1111-4111-8111-111111111111/status", adminToken, `{bad`, http.StatusBadRequest},
 		{http.MethodPut, "/api/v1/admin/tenants/11111111-1111-4111-8111-111111111111/status", adminToken, `{}`, http.StatusBadRequest},
 		{http.MethodPut, "/api/v1/admin/tenants/11111111-1111-4111-8111-111111111111/status", adminToken, `{"new_status":"ACTIVE"}`, http.StatusBadGateway},
-		{http.MethodDelete, "/api/v1/profile/members/11111111-1111-4111-8111-111111111111", ownerToken, ``, http.StatusBadGateway},
 		{http.MethodPost, "/api/v1/profile/cards/11111111-1111-4111-8111-111111111111/pdf-password", ownerToken, `{bad`, http.StatusBadRequest},
 		{http.MethodPost, "/api/v1/profile/cards/11111111-1111-4111-8111-111111111111/pdf-password", ownerToken, `{}`, http.StatusBadRequest},
 		{http.MethodPost, "/api/v1/profile/cards/11111111-1111-4111-8111-111111111111/pdf-password", ownerToken, `{"password":"123"}`, http.StatusBadGateway},
@@ -343,13 +309,8 @@ func TestAdminAndProfileEndpoints_ErrorBranchesAndAuth(t *testing.T) {
 		{http.MethodGet, "/api/v1/admin/tenants", adminToken, ``, http.StatusBadGateway},
 		{http.MethodPut, "/api/v1/profile", ownerToken, `{bad`, http.StatusBadRequest},
 		{http.MethodPut, "/api/v1/profile", ownerToken, `{}`, http.StatusBadRequest},
-		{http.MethodPut, "/api/v1/profile", ownerToken, `{"full_name":"Ana"}`, http.StatusBadGateway},
+		{http.MethodPut, "/api/v1/profile", ownerToken, `{"display_name":"Ana","holder_type":"PF"}`, http.StatusBadGateway},
 		{http.MethodGet, "/api/v1/profile", ownerToken, ``, http.StatusBadGateway},
-		{http.MethodPost, "/api/v1/profile/members", ownerToken, `{bad`, http.StatusBadRequest},
-		{http.MethodPost, "/api/v1/profile/members", ownerToken, `{}`, http.StatusBadRequest},
-		{http.MethodPost, "/api/v1/profile/members", ownerToken, `{"email":"a@b.com","role":"MEMBER"}`, http.StatusBadGateway},
-		{http.MethodGet, "/api/v1/profile/members", ownerToken, ``, http.StatusBadGateway},
-		{http.MethodDelete, "/api/v1/profile/members/m1", ownerToken, ``, http.StatusBadGateway},
 		{http.MethodPost, "/api/v1/profile/budgets", ownerToken, `{bad`, http.StatusBadRequest},
 		{http.MethodPost, "/api/v1/profile/budgets", ownerToken, `{}`, http.StatusBadRequest},
 		{http.MethodPost, "/api/v1/profile/budgets", ownerToken, `{"category_id":"c1","monthly_cap":"100.00"}`, http.StatusBadGateway},
@@ -370,8 +331,6 @@ func TestAdminAndProfileEndpoints_ErrorBranchesAndAuth(t *testing.T) {
 		{http.MethodGet, "/api/v1/profile/crypto-shred", ownerToken, ``, http.StatusMethodNotAllowed},
 		{http.MethodDelete, "/api/v1/profile/budgets", ownerToken, ``, http.StatusMethodNotAllowed},
 		{http.MethodDelete, "/api/v1/profile", ownerToken, ``, http.StatusMethodNotAllowed},
-		{http.MethodPut, "/api/v1/profile/members", ownerToken, ``, http.StatusMethodNotAllowed},
-		{http.MethodGet, "/api/v1/profile/members/m1", ownerToken, ``, http.StatusMethodNotAllowed},
 	}
 
 	for _, tc := range cases {
