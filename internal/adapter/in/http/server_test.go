@@ -33,7 +33,7 @@ func (f *fakeKafkaWriter) Close() error {
 }
 
 func TestHTTPServer_UploadStatementBrotliETagAndKafkaPartitioning(t *testing.T) {
-	t.Parallel()
+	t.Setenv("APP_ENV", "local")
 
 	var s3Calls atomic.Int32
 	mockLocalStack := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -85,6 +85,7 @@ func TestHTTPServer_UploadStatementBrotliETagAndKafkaPartitioning(t *testing.T) 
 
 	// 2. Test POST /api/v1/statements/upload
 	statementBody := strings.Join([]string{
+		"%PDF-1.4",
 		"REF: 2026-11",
 		"VENCIMENTO: 2026-11-25",
 		"TOTAL_FATURA: 359.90",
@@ -124,7 +125,7 @@ func TestHTTPServer_UploadStatementBrotliETagAndKafkaPartitioning(t *testing.T) 
 }
 
 func TestHTTPServer_RateLimiterDashboardETag304AndContractSimulate(t *testing.T) {
-	t.Parallel()
+	t.Setenv("APP_ENV", "local")
 
 	pdfParser := pdf.NewZeroPersistencePDFParser()
 	svc := service.NewStatementIngestionService(pdfParser, nil, nil, nil)

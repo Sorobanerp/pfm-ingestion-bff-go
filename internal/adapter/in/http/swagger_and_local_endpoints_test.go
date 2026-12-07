@@ -70,6 +70,7 @@ func TestSwaggerAndDevTokenSecurityLock(t *testing.T) {
 
 func TestLocalCrudInboxNfceAndStatementValidation(t *testing.T) {
 	t.Setenv("APP_ENV", "local")
+	t.Setenv("APP_ENV", "local")
 	srv := httpin.NewServer(nil)
 	handler := srv.Handler()
 
@@ -405,7 +406,7 @@ func TestLocalCrudInboxNfceAndStatementValidation(t *testing.T) {
 	var mpPdf bytes.Buffer
 	mwPdf := multipart.NewWriter(&mpPdf)
 	fwPdf, _ := mwPdf.CreateFormFile("file", "fatura.pdf")
-	_, _ = fwPdf.Write([]byte("ISSUER: ITAU | TOTAL: 100.00\n2026-11-05 | LOJA | 100.00"))
+	_, _ = fwPdf.Write([]byte("%PDF-1.4\nISSUER: ITAU | TOTAL: 100.00\n2026-11-05 | LOJA | 100.00"))
 	_ = mwPdf.Close()
 	srvWithIngest := httpin.NewServer(&stubIngestUC{})
 	reqMpPdf := httptest.NewRequest(http.MethodPost, "/api/v1/statements/upload", &mpPdf)

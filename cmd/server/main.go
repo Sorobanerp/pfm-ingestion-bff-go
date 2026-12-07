@@ -85,7 +85,8 @@ func run(ctx context.Context, getenv func(string) string) error {
 			_ = shutdownTracer(shutCtx)
 		}()
 	}
-	isLocal := strings.EqualFold(strings.TrimSpace(getenv("APP_ENV")), "local")
+	envLower := strings.ToLower(strings.TrimSpace(getenv("APP_ENV")))
+	isLocal := envLower == "local" || envLower == "development"
 
 	defaultPort := "18100"
 	defaultLocalstack := aws.DefaultLocalStackEndpoint
@@ -93,6 +94,7 @@ func run(ctx context.Context, getenv func(string) string) error {
 	defaultCoreGrpc := "localhost:18210"
 	defaultCoreHttp := "localhost:18200"
 	defaultForecastGrpc := "localhost:18110"
+	defaultEastWestScheme := "https"
 
 	if isLocal {
 		defaultPort = "8080"
@@ -101,6 +103,7 @@ func run(ctx context.Context, getenv func(string) string) error {
 		defaultCoreGrpc = "localhost:9090"
 		defaultCoreHttp = "localhost:8082"
 		defaultForecastGrpc = "localhost:9091"
+		defaultEastWestScheme = "http"
 	}
 
 	port := envOrDefault(getenv, "SERVER_PORT", envOrDefault(getenv, "PORT", defaultPort))
@@ -108,7 +111,10 @@ func run(ctx context.Context, getenv func(string) string) error {
 	kafkaBrokerRaw := envOrDefault(getenv, "KAFKA_BROKER", envOrDefault(getenv, "KAFKA_BROKERS", defaultKafka))
 	kafkaBrokers := strings.Split(kafkaBrokerRaw, ",")
 	coreLedgerGrpcTarget := envOrDefault(getenv, "CORE_LEDGER_GRPC_ADDR", defaultCoreGrpc)
-	eastWestScheme := envOrDefault(getenv, "EAST_WEST_SCHEME", "http")
+	eastWestScheme := strings.ToLower(envOrDefault(getenv, "EAST_WEST_SCHEME", defaultEastWestScheme))
+	if !isLocal && eastWestScheme != "https" {
+		return errors.New("EAST_WEST_SCHEME must be https outside explicit local/development mode")
+	}
 	coreLedgerHttpURL := envOrDefault(getenv, "CORE_LEDGER_HTTP_URL", eastWestScheme+"://"+defaultCoreHttp)
 	forecastHttpURL := envOrDefault(getenv, "FORECAST_ENGINE_HTTP_URL", eastWestScheme+"://"+envOrDefault(getenv, "FORECAST_GRPC_ADDR", defaultForecastGrpc))
 	if isLocal && getenv("CORE_LEDGER_HTTP_URL") == "" {
@@ -117,11 +123,19 @@ func run(ctx context.Context, getenv func(string) string) error {
 	if isLocal && getenv("FORECAST_ENGINE_HTTP_URL") == "" {
 		forecastHttpURL = ""
 	}
+	if !isLocal {
+		if err := grpcout.ValidateEastWestURL(coreLedgerHttpURL); err != nil {
+			return err
+		}
+		if err := grpcout.ValidateEastWestURL(forecastHttpURL); err != nil {
+			return err
+		}
+	}
 
-	// Establish East-West gRPC client connection readiness (ADR-003)
-	grpcCredsOpt := grpc.WithTransportCredentials(insecure.NewCredentials())
-	if !isLocal && !strings.EqualFold(eastWestScheme, "http") {
-		grpcCredsOpt = grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12}))
+	// Establish East-West gRPC client connection readiness (ADR-003): TLS 1.2+ mandatory outside local/development
+	grpcCredsOpt := grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12}))
+	if isLocal && eastWestScheme == "http" {
+		grpcCredsOpt = grpc.WithTransportCredentials(insecure.NewCredentials())
 	}
 	grpcConn, err := grpc.NewClient(
 		coreLedgerGrpcTarget,
@@ -142,14 +156,14 @@ func run(ctx context.Context, getenv func(string) string) error {
 	}
 	defer kafkaProducer.Close()
 
+	eastWestClient := grpcout.NewEastWestGrpcBridgeClient(coreLedgerHttpURL, forecastHttpURL)
 	ingestService := service.NewStatementIngestionService(
 		pdfParser,
 		awsAdapter,
 		awsAdapter,
 		kafkaProducer,
-	)
+	).WithQuotaGuard(eastWestClient)
 
-	eastWestClient := grpcout.NewEastWestGrpcBridgeClient(coreLedgerHttpURL, forecastHttpURL)
 	ledgerForwarder := sefaz.NewHttpGrpcBridgeForwarder(coreLedgerHttpURL)
 	nfceScraper := sefaz.NewSefazNfceScraper(ledgerForwarder)
 

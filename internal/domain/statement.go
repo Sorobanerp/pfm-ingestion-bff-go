@@ -13,8 +13,10 @@ import (
 const ScaleFactor int64 = 10000
 
 var (
-	ErrChecksumMismatch = errors.New("statement checksum mismatch: declared total does not equal computed total")
-	ErrEmptyTenantID    = errors.New("tenant_id must not be empty")
+	ErrChecksumMismatch     = errors.New("statement checksum mismatch: declared total does not equal computed total")
+	ErrEmptyTenantID        = errors.New("tenant_id must not be empty")
+	ErrSubscriptionInactive = errors.New("tenant subscription is not active")
+	ErrQuotaExceeded        = errors.New("monthly statement ingestion quota exceeded")
 )
 
 // TransactionKind classifies the nature of an extracted credit card statement line.

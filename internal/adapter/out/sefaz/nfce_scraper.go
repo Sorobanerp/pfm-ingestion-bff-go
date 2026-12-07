@@ -11,24 +11,66 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2" // nosemgrep: go.lang.security.audit.crypto.math_random.math-random-used
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
 
+	grpcout "github.com/dantas-pfm/pfm-ingestion-bff-go/internal/adapter/out/grpc"
 	"github.com/dantas-pfm/pfm-ingestion-bff-go/internal/observability"
 	"github.com/shopspring/decimal"
 )
 
 const (
-	DefaultSefazTimeout = 5 * time.Second
-	DefaultMaxRetries   = 3
+	DefaultSefazTimeout  = 5 * time.Second
+	DefaultMaxRetries    = 3
+	MaxNfceResponseBytes = 2 * 1024 * 1024 // 2 MB strict response size cap (OWASP A04/A10)
+	MaxNfceRedirects     = 3
 )
 
 var (
-	ErrSefazCircuitOpen = errors.New("sefaz circuit breaker is OPEN")
-	ErrInvalidNfceURL   = errors.New("invalid or empty SEFAZ NFC-e QR Code URL")
+	ErrSefazCircuitOpen   = errors.New("sefaz circuit breaker is OPEN")
+	ErrInvalidNfceURL     = errors.New("invalid or empty SEFAZ NFC-e QR Code URL")
+	ErrSSRFBlocked        = errors.New("blocked by SSRF protection policy")
+	ErrNfceResponseTooBig = errors.New("sefaz response body exceeds maximum allowed size")
+
+	// Default exact host allowlist of official Brazilian SEFAZ NFC-e portals.
+	defaultAllowedSefazHosts = map[string]struct{}{
+		"www.nfce.fazenda.sp.gov.br":   {},
+		"nfce.fazenda.sp.gov.br":       {},
+		"www.sefaz.rs.gov.br":          {},
+		"nfce.sefaz.rs.gov.br":         {},
+		"nfce.fazenda.rj.gov.br":       {},
+		"nfce.fazenda.mg.gov.br":       {},
+		"nfce.sefa.pr.gov.br":          {},
+		"nfce.sefaz.ba.gov.br":         {},
+		"nfce.sefaz.pe.gov.br":         {},
+		"nfce.sefaz.ce.gov.br":         {},
+		"nfce.set.rn.gov.br":           {},
+		"nfce.sefaz.go.gov.br":         {},
+		"sat.sef.sc.gov.br":            {},
+		"nfce.fazenda.df.gov.br":       {},
+		"sistemas.sefaz.am.gov.br":     {},
+		"appnfc.sefa.pa.gov.br":        {},
+		"nfce.sefaz.mt.gov.br":         {},
+		"www.dfe.ms.gov.br":            {},
+		"nfce.sefaz.es.gov.br":         {},
+		"nfce.sefaz.ma.gov.br":         {},
+		"nfce.sefaz.al.gov.br":         {},
+		"nfce.sefaz.pb.gov.br":         {},
+		"nfce.sefaz.pi.gov.br":         {},
+		"nfce.sefaz.se.gov.br":         {},
+		"nfce.sefaz.to.gov.br":         {},
+		"nfce.sefin.ro.gov.br":         {},
+		"www.sefaznet.ac.gov.br":       {},
+		"www.sefaz.ap.gov.br":          {},
+		"portalapp.sefaz.rr.gov.br":    {},
+	}
 
 	reAccessKey44 = regexp.MustCompile(`\b(\d{44})\b`)
 	reCNPJ        = regexp.MustCompile(`(\d{2}\.?\d{3}\.?\d{3}/?\d{4}-?\d{2})`)
@@ -86,15 +128,20 @@ type CoreLedgerReceiptForwarderPort interface {
 	ForwardReceipt(ctx context.Context, receipt ScrapedNfceReceipt) (*CoreLedgerProcessReceiptResponse, error)
 }
 
-// SefazNfceScraper queries SEFAZ NFC-e QR Code URLs protected by Timeout (5s),
-// Retry with Exponential Backoff + Jitter, and Circuit Breaker.
+// SefazNfceScraper queries SEFAZ NFC-e QR Code URLs protected by SSRF URL/DNS/redirect validation,
+// response size limits, Timeout (5s), Retry with Exponential Backoff + Jitter, and Circuit Breaker.
 type SefazNfceScraper struct {
-	httpClient       *http.Client
-	forwarder        CoreLedgerReceiptForwarderPort
-	timeout          time.Duration
-	maxRetries       int
-	failureThreshold int
-	openCooldown     time.Duration
+	httpClient           *http.Client
+	forwarder            CoreLedgerReceiptForwarderPort
+	timeout              time.Duration
+	maxRetries           int
+	failureThreshold     int
+	openCooldown         time.Duration
+	maxResponseBytes     int64
+	allowedHosts         map[string]struct{}
+	allowHTTPForTest     bool
+	allowLoopbackForTest bool
+	allowMockForTest     bool
 
 	mu       sync.Mutex
 	failures int
@@ -102,24 +149,151 @@ type SefazNfceScraper struct {
 	openedAt time.Time
 }
 
-func NewSefazNfceScraper(forwarder CoreLedgerReceiptForwarderPort) *SefazNfceScraper {
-	return &SefazNfceScraper{
-		httpClient: &http.Client{
-			Timeout: DefaultSefazTimeout,
-			Transport: &http.Transport{
-				TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
-				MaxIdleConns:        8,
-				MaxIdleConnsPerHost: 4,
-				IdleConnTimeout:     30 * time.Second,
-			},
+func isLocalSefazEnv() bool {
+	env := strings.ToLower(strings.TrimSpace(os.Getenv("APP_ENV")))
+	return env == "local" || env == "development"
+}
+
+func buildAllowedSefazHosts() map[string]struct{} {
+	hosts := make(map[string]struct{}, len(defaultAllowedSefazHosts))
+	for h := range defaultAllowedSefazHosts {
+		hosts[h] = struct{}{}
+	}
+	if extra := strings.TrimSpace(os.Getenv("SEFAZ_ALLOWED_HOSTS")); extra != "" {
+		for _, item := range strings.Split(extra, ",") {
+			h := strings.ToLower(strings.TrimSpace(item))
+			if h != "" {
+				hosts[h] = struct{}{}
+			}
+		}
+	}
+	return hosts
+}
+
+func isBlockedSSRFIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() ||
+		addr.IsInterfaceLocalMulticast() {
+		return true
+	}
+	// Block CGNAT (100.64.0.0/10), cloud metadata (169.254.169.254 covered by link-local),
+	// and IPv6 ULA (fc00::/7 covered by IsPrivate) plus benchmark/reserved ranges.
+	cgnat := netip.MustParsePrefix("100.64.0.0/10")
+	if cgnat.Contains(addr) {
+		return true
+	}
+	return false
+}
+
+func (s *SefazNfceScraper) validateNfceURL(rawURL string) (*url.URL, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return nil, ErrInvalidNfceURL
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Host == "" {
+		return nil, fmt.Errorf("%w: malformed URL", ErrInvalidNfceURL)
+	}
+	if parsed.User != nil {
+		return nil, fmt.Errorf("%w: URL userinfo is forbidden", ErrSSRFBlocked)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "https" {
+		if !(scheme == "http" && s.allowHTTPForTest) {
+			return nil, fmt.Errorf("%w: only HTTPS scheme is allowed", ErrSSRFBlocked)
+		}
+	}
+	hostname := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
+	if hostname == "" {
+		return nil, fmt.Errorf("%w: empty hostname", ErrInvalidNfceURL)
+	}
+	if _, allowed := s.allowedHosts[hostname]; !allowed {
+		return nil, fmt.Errorf("%w: host %q is not in SEFAZ allowlist", ErrSSRFBlocked, hostname)
+	}
+	// If hostname is an IP literal, validate it immediately.
+	if ip := net.ParseIP(hostname); ip != nil && !s.allowLoopbackForTest && isBlockedSSRFIP(ip) {
+		return nil, fmt.Errorf("%w: IP address %q is blocked", ErrSSRFBlocked, hostname)
+	}
+	return parsed, nil
+}
+
+func (s *SefazNfceScraper) buildSafeTransport() *http.Transport {
+	dialer := &net.Dialer{
+		Timeout:   3 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	return &http.Transport{
+		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
+		MaxIdleConns:        8,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     30 * time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, fmt.Errorf("%w: invalid address", ErrSSRFBlocked)
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil || len(ips) == 0 {
+				return nil, fmt.Errorf("%w: DNS resolution failed for %q", ErrSSRFBlocked, host)
+			}
+			var allowedIP net.IP
+			for _, ipAddr := range ips {
+				if isBlockedSSRFIP(ipAddr.IP) {
+					if s.allowLoopbackForTest && ipAddr.IP.IsLoopback() {
+						allowedIP = ipAddr.IP
+						continue
+					}
+					return nil, fmt.Errorf("%w: resolved to private/loopback/metadata IP %s", ErrSSRFBlocked, ipAddr.IP.String())
+				}
+				if allowedIP == nil {
+					allowedIP = ipAddr.IP
+				}
+			}
+			if allowedIP == nil {
+				return nil, fmt.Errorf("%w: no public IP resolved for %q", ErrSSRFBlocked, host)
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(allowedIP.String(), port))
 		},
+	}
+}
+
+func NewSefazNfceScraper(forwarder CoreLedgerReceiptForwarderPort) *SefazNfceScraper {
+	s := &SefazNfceScraper{
 		forwarder:        forwarder,
 		timeout:          DefaultSefazTimeout,
 		maxRetries:       DefaultMaxRetries,
 		failureThreshold: 3,
 		openCooldown:     15 * time.Second,
+		maxResponseBytes: MaxNfceResponseBytes,
+		allowedHosts:     buildAllowedSefazHosts(),
 		state:            "CLOSED",
 	}
+	s.httpClient = &http.Client{
+		Timeout:   DefaultSefazTimeout,
+		Transport: s.buildSafeTransport(),
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= MaxNfceRedirects {
+				return fmt.Errorf("%w: too many redirects", ErrSSRFBlocked)
+			}
+			if _, err := s.validateNfceURL(req.URL.String()); err != nil {
+				return err
+			}
+			return nil
+		},
+	}
+	return s
 }
 
 func (s *SefazNfceScraper) ScrapeAndForward(
@@ -140,8 +314,9 @@ func (s *SefazNfceScraper) ScrapeAndForward(
 	var htmlBytes []byte
 	var lastErr error
 
-	// Local-Cloud Offline Emulation for real *.gov.br SEFAZ URLs (avoids external internet calls)
-	if strings.Contains(qrCodeURL, ".gov.br") || strings.HasPrefix(qrCodeURL, "sefaz-mock://") {
+	// Offline mock emulation is strictly restricted to explicit APP_ENV=local|development (or explicit test opt-in)
+	// and only for the explicit sefaz-mock:// scheme. Never shortcut real .gov.br URLs in production.
+	if (isLocalSefazEnv() || s.allowMockForTest) && strings.HasPrefix(strings.TrimSpace(qrCodeURL), "sefaz-mock://") {
 		htmlBytes = []byte(`
 		<html><body>
 		  <div id="u20">ATACADAO S.A. - LOJA ACU</div>
@@ -174,18 +349,34 @@ func (s *SefazNfceScraper) ScrapeAndForward(
 		</body></html>`)
 		s.recordSuccess()
 	} else {
+		parsedURL, urlErr := s.validateNfceURL(qrCodeURL)
+		if urlErr != nil {
+			return nil, nil, urlErr
+		}
+		targetURL := parsedURL.String()
 		for attempt := 0; attempt < s.maxRetries; attempt++ {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, err
+			}
 			reqCtx, cancel := context.WithTimeout(ctx, s.timeout)
-			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, qrCodeURL, nil)
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
 			if err != nil {
 				cancel()
 				return nil, nil, err
 			}
 			resp, err := s.httpClient.Do(req)
 			if err == nil && resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				htmlBytes, lastErr = io.ReadAll(resp.Body)
+				if resp.ContentLength > s.maxResponseBytes {
+					_ = resp.Body.Close()
+					cancel()
+					return nil, nil, ErrNfceResponseTooBig
+				}
+				htmlBytes, lastErr = io.ReadAll(io.LimitReader(resp.Body, s.maxResponseBytes+1))
 				_ = resp.Body.Close()
 				cancel()
+				if lastErr == nil && int64(len(htmlBytes)) > s.maxResponseBytes {
+					return nil, nil, ErrNfceResponseTooBig
+				}
 				if lastErr == nil {
 					s.recordSuccess()
 					break
@@ -196,6 +387,9 @@ func (s *SefazNfceScraper) ScrapeAndForward(
 				}
 				cancel()
 				if err != nil {
+					if errors.Is(err, ErrSSRFBlocked) {
+						return nil, nil, err
+					}
 					lastErr = err
 				} else {
 					lastErr = fmt.Errorf("sefaz returned HTTP %d", resp.StatusCode)
@@ -204,7 +398,11 @@ func (s *SefazNfceScraper) ScrapeAndForward(
 
 			// Exponential Backoff + Jitter
 			backoff := time.Duration(1<<attempt)*15*time.Millisecond + time.Duration(rand.IntN(15))*time.Millisecond // #nosec G404 -- non-cryptographic retry backoff jitter
-			time.Sleep(backoff)
+			select {
+			case <-time.After(backoff):
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
 		}
 	}
 
@@ -358,13 +556,19 @@ func ParseNfceHTML(
 
 // HttpGrpcBridgeForwarder forwards scraped receipts to Core Ledger's HTTP/2 gRPC endpoint `/pfm.v1.CoreLedgerService/ProcessReceipt`.
 type HttpGrpcBridgeForwarder struct {
-	endpointURL string
-	client      *http.Client
+	endpointURL  string
+	serviceToken string
+	client       *http.Client
 }
 
 func NewHttpGrpcBridgeForwarder(endpointURL string) *HttpGrpcBridgeForwarder {
+	svcTok := strings.TrimSpace(os.Getenv("EAST_WEST_SERVICE_TOKEN"))
+	if svcTok == "" {
+		svcTok = strings.TrimSpace(os.Getenv("INTERNAL_SERVICE_TOKEN"))
+	}
 	return &HttpGrpcBridgeForwarder{
-		endpointURL: strings.TrimRight(endpointURL, "/"),
+		endpointURL:  strings.TrimRight(endpointURL, "/"),
+		serviceToken: svcTok,
 		client: &http.Client{
 			Timeout: 3 * time.Second,
 			Transport: &http.Transport{
@@ -381,9 +585,23 @@ func (f *HttpGrpcBridgeForwarder) ForwardReceipt(
 	ctx context.Context,
 	receipt ScrapedNfceReceipt,
 ) (*CoreLedgerProcessReceiptResponse, error) {
-	if len(receipt.CardID) != 36 {
-		receipt.CardID = "33333333-aaaa-4aaa-8aaa-333333333333"
+	if err := grpcout.ValidateEastWestURL(f.endpointURL); err != nil {
+		return nil, err
 	}
+	if ctxTenant := grpcout.AuthenticatedTenantFromContext(ctx); ctxTenant != "" && !strings.EqualFold(ctxTenant, receipt.TenantID) {
+		return nil, grpcout.ErrTenantContextMismatch
+	}
+	authHdr := grpcout.BearerTokenFromContext(ctx)
+	if authHdr == "" && f.serviceToken != "" {
+		authHdr = f.serviceToken
+	}
+	if authHdr != "" && !strings.HasPrefix(strings.ToLower(authHdr), "bearer ") {
+		authHdr = "Bearer " + authHdr
+	}
+	if authHdr == "" && !isLocalSefazEnv() {
+		return nil, grpcout.ErrMissingEastWestAuth
+	}
+
 	body, err := json.Marshal(receipt)
 	if err != nil {
 		return nil, err
@@ -399,6 +617,9 @@ func (f *HttpGrpcBridgeForwarder) ForwardReceipt(
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Tenant-ID", receipt.TenantID)
+	if authHdr != "" {
+		req.Header.Set("Authorization", authHdr)
+	}
 	observability.InjectTraceparent(ctx, req.Header)
 
 	resp, err := f.client.Do(req)

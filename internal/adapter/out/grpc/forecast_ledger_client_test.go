@@ -13,6 +13,7 @@ import (
 )
 
 func TestEastWestGrpcBridgeClient_FetchDashboardSummary(t *testing.T) {
+	t.Setenv("APP_ENV", "local")
 	// 1. Mock server that returns 200 OK
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "tenant-test", r.Header.Get("X-Tenant-ID"))
@@ -42,6 +43,7 @@ func TestEastWestGrpcBridgeClient_FetchDashboardSummary(t *testing.T) {
 }
 
 func TestEastWestGrpcBridgeClient_SimulateContract(t *testing.T) {
+	t.Setenv("APP_ENV", "local")
 	// Mock forecast server
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -107,6 +109,7 @@ func TestEastWestGrpcBridgeClient_CircuitBreaker(t *testing.T) {
 }
 
 func TestEastWestGrpcBridgeClient_CoreLedger500(t *testing.T) {
+	t.Setenv("APP_ENV", "local")
 	srvErr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
@@ -121,6 +124,7 @@ func TestEastWestGrpcBridgeClient_CoreLedger500(t *testing.T) {
 }
 
 func TestSimulateContract_EdgeCasesAnd500(t *testing.T) {
+	t.Setenv("APP_ENV", "local")
 	srv500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
@@ -154,6 +158,7 @@ func TestSimulateContract_EdgeCasesAnd500(t *testing.T) {
 }
 
 func TestEastWestGrpcBridgeClient_GobreakerAndIdempotentRetry(t *testing.T) {
+	t.Setenv("APP_ENV", "local")
 	var attempts int
 	srvRetry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		attempts++
@@ -175,6 +180,7 @@ func TestEastWestGrpcBridgeClient_GobreakerAndIdempotentRetry(t *testing.T) {
 }
 
 func TestEastWestGrpcBridgeClient_AllAdminAndProfileMethods(t *testing.T) {
+	t.Setenv("APP_ENV", "local")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"status":"OK"}`))
@@ -221,6 +227,7 @@ func TestEastWestGrpcBridgeClient_AllAdminAndProfileMethods(t *testing.T) {
 }
 
 func TestEastWestGrpcBridgeClient_BearerForwardingTLSAndLedgerMethods(t *testing.T) {
+	t.Setenv("APP_ENV", "local")
 	var seenAuth []string
 	var seenPaths []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -298,4 +305,45 @@ func TestEastWestGrpcBridgeClient_BearerForwardingTLSAndLedgerMethods(t *testing
 	upErr := &UpstreamHTTPError{StatusCode: http.StatusConflict, Message: "duplicate"}
 	assert.Contains(t, upErr.Error(), "409")
 	assert.Contains(t, upErr.Error(), "duplicate")
+}
+
+func TestEastWestGrpcBridgeClient_ProdSecurityAndQuota(t *testing.T) {
+	t.Setenv("APP_ENV", "prod")
+
+	// 1. Plain HTTP rejected in prod
+	insecureClient := NewEastWestGrpcBridgeClient("http://core-ledger.internal:8082", "")
+	_, err := insecureClient.ListCreditCards(WithBearerToken(context.Background(), "tok"), "t1")
+	assert.ErrorIs(t, err, ErrInsecureEastWestTransport)
+
+	// 2. HTTPS without auth credential rejected fail-closed in prod
+	quotaStatus := http.StatusOK
+	quotaBody := `{"allowed":true,"subscriptionStatus":"ACTIVE"}`
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(quotaStatus)
+		_, _ = w.Write([]byte(quotaBody))
+	}))
+	defer tlsSrv.Close()
+
+	tlsClient := NewEastWestGrpcBridgeClient(tlsSrv.URL, "").WithHTTPClient(tlsSrv.Client()).WithServiceToken("")
+	_, err = tlsClient.ListCreditCards(context.Background(), "t1")
+	assert.ErrorIs(t, err, ErrMissingEastWestAuth)
+
+	// 3. Tenant context mismatch rejected
+	ctxMismatch := WithAuthenticatedTenant(WithBearerToken(context.Background(), "signed-jwt"), "tenant-a")
+	_, err = tlsClient.ListCreditCards(ctxMismatch, "tenant-b")
+	assert.ErrorIs(t, err, ErrTenantContextMismatch)
+
+	// 4. Quota reservation: ACTIVE allowed, 402 inactive, 429 quota exceeded
+	ctxOK := WithAuthenticatedTenant(WithBearerToken(context.Background(), "signed-jwt"), "tenant-a")
+	require.NoError(t, tlsClient.ReserveMonthlyStatementQuota(ctxOK, "tenant-a"))
+
+	quotaStatus = http.StatusPaymentRequired
+	quotaBody = `{"error":"subscription suspended"}`
+	err = tlsClient.ReserveMonthlyStatementQuota(ctxOK, "tenant-a")
+	assert.Error(t, err)
+
+	quotaStatus = http.StatusTooManyRequests
+	quotaBody = `{"error":"monthly limit reached"}`
+	err = tlsClient.ReserveMonthlyStatementQuota(ctxOK, "tenant-a")
+	assert.Error(t, err)
 }

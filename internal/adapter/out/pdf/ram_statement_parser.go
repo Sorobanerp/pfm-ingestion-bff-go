@@ -16,11 +16,16 @@ import (
 	"github.com/shopspring/decimal"
 )
 
-const MaxRAMStatementBytes = 15 * 1024 * 1024 // 15 MB strict RAM limit (ADR-006)
+const (
+	MaxRAMStatementBytes          = 15 * 1024 * 1024 // 15 MB strict RAM limit (ADR-006)
+	DefaultMaxConcurrentPDFParses = 4
+)
 
 var (
-	ErrPayloadTooLarge = errors.New("pdf payload exceeds 15MB RAM limit")
-	ErrEmptyPayload    = errors.New("pdf payload is empty")
+	ErrPayloadTooLarge     = errors.New("pdf payload exceeds 15MB RAM limit")
+	ErrEmptyPayload        = errors.New("pdf payload is empty")
+	ErrInvalidPDFSignature = errors.New("invalid PDF signature: payload must start with %PDF-")
+	ErrPDFDecryptionFailed = errors.New("failed to decrypt password-protected PDF in memory")
 
 	// Matches Header Metadata:
 	// e.g. "ISSUER: ITAU | CARD: 4532 | REF: 2026-11 | DUE: 2026-11-25 | TOTAL: 1450.90"
@@ -45,10 +50,22 @@ var (
 type ZeroPersistencePDFParser struct {
 	// OnBufferWiped is an optional test hook invoked after the RAM buffer is zeroed out via defer.
 	OnBufferWiped func(wipedSlice []byte)
+	sem           chan struct{}
 }
 
 func NewZeroPersistencePDFParser() *ZeroPersistencePDFParser {
-	return &ZeroPersistencePDFParser{}
+	return &ZeroPersistencePDFParser{
+		sem: make(chan struct{}, DefaultMaxConcurrentPDFParses),
+	}
+}
+
+// WithMaxConcurrency sets the maximum number of concurrent PDF parsing operations.
+func (p *ZeroPersistencePDFParser) WithMaxConcurrency(n int) *ZeroPersistencePDFParser {
+	if n <= 0 {
+		n = DefaultMaxConcurrentPDFParses
+	}
+	p.sem = make(chan struct{}, n)
+	return p
 }
 
 func (p *ZeroPersistencePDFParser) ParseStatementInRAM(
@@ -59,10 +76,14 @@ func (p *ZeroPersistencePDFParser) ParseStatementInRAM(
 	password string,
 	pdfBytes []byte,
 ) (*domain.Statement, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if len(pdfBytes) == 0 {
 		return nil, ErrEmptyPayload
 	}
 	if len(pdfBytes) > MaxRAMStatementBytes {
+		zeroBytes(pdfBytes)
 		return nil, ErrPayloadTooLarge
 	}
 
@@ -85,19 +106,51 @@ func (p *ZeroPersistencePDFParser) ParseStatementInRAM(
 		}
 	}()
 
-	workingBytes := ramBuffer
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
-	// If the payload is an encrypted PDF container with password protection, unlock in RAM via pdfcpu
-	if password != "" && bytes.HasPrefix(ramBuffer, []byte("%PDF-")) {
-		unlocked, err := unlockPDFInMemory(ramBuffer, password)
-		if err == nil && len(unlocked) > 0 {
-			decryptedRAMBuffer = unlocked
-			workingBytes = decryptedRAMBuffer
+	// Enforce strict PDF magic header (%PDF-) before any processing (OWASP A04/A08).
+	trimmedHeader := bytes.TrimLeft(ramBuffer, " \t\r\n")
+	if !bytes.HasPrefix(trimmedHeader, []byte("%PDF-")) {
+		return nil, ErrInvalidPDFSignature
+	}
+
+	// Bound concurrent PDF parsing operations with context-aware semaphore.
+	if p.sem != nil {
+		select {
+		case p.sem <- struct{}{}:
+			defer func() { <-p.sem }()
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	workingBytes := ramBuffer
+
+	// If a password is provided, fail closed if in-memory decryption via pdfcpu fails.
+	if password != "" {
+		unlocked, err := unlockPDFInMemory(ctx, ramBuffer, password)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrPDFDecryptionFailed, err)
+		}
+		if len(unlocked) == 0 {
+			return nil, fmt.Errorf("%w: empty decrypted output", ErrPDFDecryptionFailed)
+		}
+		decryptedRAMBuffer = unlocked
+		workingBytes = decryptedRAMBuffer
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	rawText := extractStatementTextFromRAM(workingBytes)
-	return parseStatementLines(tenantID, issuer, cardLast4, rawText)
+	return parseStatementLines(ctx, tenantID, issuer, cardLast4, rawText)
 }
 
 func zeroBytes(buf []byte) {
@@ -105,8 +158,11 @@ func zeroBytes(buf []byte) {
 }
 
 // unlockPDFInMemory uses pdfcpu to decrypt a password-protected PDF stream strictly in RAM
-// using bytes.NewReader and bytes.Buffer (zero disk I/O).
-func unlockPDFInMemory(encryptedPDF []byte, password string) ([]byte, error) {
+// using bytes.NewReader and bytes.Buffer (zero disk I/O), honoring caller context cancellation.
+func unlockPDFInMemory(ctx context.Context, encryptedPDF []byte, password string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	conf := model.NewDefaultConfiguration()
 	conf.UserPW = password
 	conf.OwnerPW = password
@@ -114,7 +170,7 @@ func unlockPDFInMemory(encryptedPDF []byte, password string) ([]byte, error) {
 
 	rs := bytes.NewReader(encryptedPDF)
 	var outBuf bytes.Buffer
-	if err := api.Decrypt(context.Background(), rs, &outBuf, conf); err != nil {
+	if err := api.Decrypt(ctx, rs, &outBuf, conf); err != nil {
 		return nil, fmt.Errorf("pdfcpu in-memory decrypt failed: %w", err)
 	}
 	return outBuf.Bytes(), nil
@@ -136,11 +192,15 @@ func extractStatementTextFromRAM(data []byte) string {
 }
 
 func parseStatementLines(
+	ctx context.Context,
 	tenantID string,
 	issuer domain.Issuer,
 	cardLast4 string,
 	content string,
 ) (*domain.Statement, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var declaredTotal domain.ExactDecimal
 	hasDeclaredTotal := false
 	referenceMonth := "2026-11"
@@ -163,7 +223,12 @@ func parseStatementLines(
 
 	var txs []domain.RawTransaction
 	lines := strings.Split(content, "\n")
-	for _, rawLine := range lines {
+	for idx, rawLine := range lines {
+		if idx%64 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue

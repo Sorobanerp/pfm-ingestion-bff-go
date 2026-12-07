@@ -322,7 +322,7 @@ func TestAuth_ProfileEndpointAntiSpoofingAndOutboundBearerForwarding(t *testing.
 
 	var capturedAuth string
 	var capturedTenant string
-	coreMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	coreMock := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		capturedAuth = r.Header.Get("Authorization")
 		capturedTenant = r.Header.Get("X-Tenant-ID")
 		w.WriteHeader(http.StatusOK)
@@ -330,7 +330,7 @@ func TestAuth_ProfileEndpointAntiSpoofingAndOutboundBearerForwarding(t *testing.
 	}))
 	defer coreMock.Close()
 
-	srv := NewServer(nil).WithEastWestClient(grpcout.NewEastWestGrpcBridgeClient(coreMock.URL, ""))
+	srv := NewServer(nil).WithEastWestClient(grpcout.NewEastWestGrpcBridgeClient(coreMock.URL, "").WithHTTPClient(coreMock.Client()))
 	validTok := signTestHS256JWT(t, "super-secret-prod-hmac-key-32bytes!", "11111111-1111-1111-1111-111111111111", "OWNER", "pfm-auth", time.Now().Add(time.Hour))
 
 	// Cross-tenant X-Tenant-ID spoofing on /api/v1/profile returns 403 Forbidden
@@ -382,7 +382,7 @@ func TestServer_CoreLedgerUpstreamProxyEndpoints(t *testing.T) {
 	t.Setenv("JWT_ISSUER", "pfm-auth")
 
 	returnErr := false
-	coreMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	coreMock := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if returnErr {
 			w.WriteHeader(http.StatusConflict)
 			_, _ = w.Write([]byte(`{"error":"duplicate resource"}`))
@@ -406,7 +406,7 @@ func TestServer_CoreLedgerUpstreamProxyEndpoints(t *testing.T) {
 	}))
 	defer coreMock.Close()
 
-	srv := NewServer(nil).WithEastWestClient(grpcout.NewEastWestGrpcBridgeClient(coreMock.URL, ""))
+	srv := NewServer(nil).WithEastWestClient(grpcout.NewEastWestGrpcBridgeClient(coreMock.URL, "").WithHTTPClient(coreMock.Client()))
 	validTok := signTestHS256JWT(t, "super-secret-prod-hmac-key-32bytes!", "11111111-1111-1111-1111-111111111111", "OWNER", "pfm-auth", time.Now().Add(time.Hour))
 
 	doReq := func(method, path string, body string) *httptest.ResponseRecorder {
